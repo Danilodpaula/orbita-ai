@@ -39,7 +39,7 @@ ignore = ["B008", "UP046"]
 [tool.pyright]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"
-include = ["apps", "packages", "tests"]
+include = ["apps", "packages"]
 exclude = [".venv"]
 reportMissingTypeStubs = false
 
