@@ -11,7 +11,7 @@ logger = configure_logging("api", settings.log_level)
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
     logger.info("service_started")
     yield
     logger.info("service_stopped")
