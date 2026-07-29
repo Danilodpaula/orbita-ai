@@ -1,0 +1,5 @@
+from packages.runtime.worker import run
+
+
+if __name__ == "__main__":
+    run("trend-worker")

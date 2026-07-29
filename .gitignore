@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.venv/
+dist/
+build/
+*.egg-info/
+
+# Environment and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+secrets/
+
+# IDE
+.idea/
+.vscode/
+.DS_Store
+
+# Runtime data
+.data/
+coverage.xml
+htmlcov/
