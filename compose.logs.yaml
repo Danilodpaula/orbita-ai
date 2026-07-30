@@ -1,0 +1,50 @@
+name: orbita-ai-logs
+
+services:
+  loki:
+    image: ${LOKI_IMAGE:-grafana/loki:3.5.3}
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    ports:
+      - "${LOKI_HOST:-127.0.0.1}:${LOKI_PORT:-3100}:3100"
+    volumes:
+      - ./configs/observability/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki-data:/loki
+    networks:
+      - orbita
+    healthcheck:
+      test: ["CMD", "/usr/bin/loki", "-config.file=/etc/loki/loki.yaml", "-verify-config"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  vector-cloud:
+    image: ${VECTOR_IMAGE:-timberio/vector:latest-alpine}
+    command: ["--config", "/etc/vector/vector.toml"]
+    user: "0:0"
+    volumes:
+      - ./configs/observability/vector-cloud.toml:/etc/vector/vector.toml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - vector-cloud-data:/var/lib/vector
+    depends_on:
+      loki:
+        condition: service_healthy
+    networks:
+      - orbita
+    healthcheck:
+      test: ["CMD", "vector", "validate", "/etc/vector/vector.toml"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+networks:
+  orbita:
+    external: true
+    name: ${ORBITA_DOCKER_NETWORK:-orbita-ai_default}
+
+volumes:
+  loki-data:
+  vector-cloud-data:

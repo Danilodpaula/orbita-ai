@@ -13,7 +13,9 @@ build/
 .env
 .env.*
 !.env.example
+!.env.logs.example
 !.env.worker.example
+!.env.worker.logs.example
 *.pem
 *.key
 credentials*.json

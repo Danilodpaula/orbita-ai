@@ -146,9 +146,44 @@ docker compose --env-file .env.worker -f compose.worker.yaml down
 - Services log JSON with `service`, timestamp, level and message fields.
 - The API container health check calls `/health/live`.
 - Worker containers use `packages.runtime.healthcheck` to verify Redis connectivity.
-- The cloud host should forward Docker logs to the selected log backend.
+- The cloud host runs Loki as the central log backend with a 7-day retention window.
+- Vector runs on the cloud host and local worker host to forward selected Docker
+  container logs into Loki.
+- Keep Loki bound to `127.0.0.1:3100` on the cloud host. Local workers should reach it
+  through an authenticated tunnel, not a public port.
 - Alerts should cover API health, worker container health, Redis connectivity and disk
   space on both the cloud host and local workstation.
+
+Cloud log backend:
+
+```bash
+cp .env.logs.example .env.logs
+docker compose --env-file .env.logs -f compose.logs.yaml up -d
+curl -fsS http://127.0.0.1:3100/ready
+```
+
+Local worker log tunnel:
+
+```bash
+ssh -N \
+  -L 0.0.0.0:13100:127.0.0.1:3100 \
+  ubuntu@<cloud-host>
+```
+
+Local worker collector:
+
+```bash
+cp .env.worker.logs.example .env.worker.logs
+docker compose --env-file .env.worker.logs -f compose.worker.logs.yaml up -d
+```
+
+Validate centralized log ingestion from both hosts:
+
+```bash
+curl -fsS 'http://127.0.0.1:3100/loki/api/v1/labels'
+curl -fsS --get 'http://127.0.0.1:3100/loki/api/v1/query' \
+  --data-urlencode 'query=count_over_time({project="orbita-ai"}[10m])'
+```
 
 ## End-to-end smoke test
 
