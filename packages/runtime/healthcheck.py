@@ -7,15 +7,15 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 
-from redis.asyncio import Redis
-from redis.exceptions import RedisError
-
-from packages.settings.config import get_settings
-
 DEFAULT_TIMEOUT_SECONDS = 5.0
 
 
 async def check_redis(timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> bool:
+    from redis.asyncio import Redis
+    from redis.exceptions import RedisError
+
+    from packages.settings.config import get_settings
+
     settings = get_settings()
     client = Redis.from_url(  # pyright: ignore[reportUnknownMemberType]
         settings.redis_url,

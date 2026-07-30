@@ -1,3 +1,7 @@
+import importlib
+import sys
+from importlib.abc import MetaPathFinder
+from importlib.machinery import ModuleSpec
 from typing import Any
 
 from packages.runtime import healthcheck
@@ -27,3 +31,26 @@ def test_healthcheck_cli_returns_zero_for_successful_http(monkeypatch: Any) -> N
     monkeypatch.setattr(healthcheck, "check_http", lambda _url, _timeout: True)
 
     assert healthcheck.main(["--timeout", "1.5", "http", "https://api.example.test"]) == 0
+
+
+def test_http_healthcheck_module_import_does_not_require_redis(
+    monkeypatch: Any,
+) -> None:
+    class BlockRedisFinder(MetaPathFinder):
+        def find_spec(
+            self,
+            fullname: str,
+            path: object | None = None,
+            target: object | None = None,
+        ) -> ModuleSpec | None:
+            if fullname == "redis" or fullname.startswith("redis."):
+                raise ModuleNotFoundError(fullname)
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", [BlockRedisFinder(), *sys.meta_path])
+    monkeypatch.delitem(sys.modules, "redis", raising=False)
+
+    module = importlib.reload(healthcheck)
+    monkeypatch.setattr(module, "check_http", lambda _url, _timeout: True)
+
+    assert module.main(["http", "https://api.example.test/health/live"]) == 0
