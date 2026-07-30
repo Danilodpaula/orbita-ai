@@ -1,0 +1,133 @@
+# Hybrid infrastructure runbook
+
+This runbook prepares the ORBITA AI MVP for a hybrid operation: the control plane runs
+online, while heavy media processing runs on a local workstation.
+
+Do not paste secrets into tickets, pull requests, logs or shell history. Keep runtime
+credentials only in untracked `.env` files or the target platform secret store.
+
+## Target topology
+
+- Oracle Cloud runs `api`, PostgreSQL and Redis.
+- The public API is exposed through HTTPS behind a firewall that only opens required
+  inbound ports.
+- Cloudflare R2 is the production object store. MinIO remains local-only.
+- The local workstation runs Docker and starts `media-worker` from `compose.worker.yaml`.
+- The worker reaches PostgreSQL, Redis and R2 through authenticated endpoints.
+- All services emit structured JSON logs to stdout/stderr for collection by the host.
+
+## Oracle Cloud checklist
+
+1. Create the compute instance or container host for the control plane.
+2. Open inbound firewall rules only for SSH from the operator network and HTTPS from the
+   internet.
+3. Keep PostgreSQL and Redis private where possible. If the local worker must reach Redis
+   directly, require authentication and use a protected network path such as VPN, tunnel or
+   TLS endpoint.
+4. Install Docker and the Compose plugin on the host.
+5. Copy the repository to the host and create the production `.env` from `.env.example`.
+6. Start only the online services on the cloud host:
+
+```bash
+docker compose up --build -d postgres redis api
+```
+
+7. Validate service health:
+
+```bash
+docker compose ps
+curl -fsS https://<api-subdomain>/health/live
+```
+
+## HTTPS, domain and firewall
+
+- Point the chosen domain or subdomain to the public entrypoint.
+- Terminate HTTPS at the reverse proxy or managed load balancer.
+- Redirect HTTP to HTTPS once certificate issuance is confirmed.
+- Keep service ports for PostgreSQL, Redis and n8n closed to the public internet.
+- Record the exact hostname and firewall rule IDs in the ClickUp task, not credentials.
+
+## Object storage
+
+- Create the production bucket in Cloudflare R2.
+- Configure application credentials with the minimum bucket permissions needed by the
+  media pipeline.
+- Set lifecycle retention for temporary render inputs and outputs separately from final
+  published assets.
+- Keep local MinIO for development and never reuse MinIO credentials in production.
+
+## Local worker setup
+
+1. Install Docker on the local workstation.
+2. Copy `.env.worker.example` to `.env.worker`.
+3. Fill `.env.worker` with the authenticated production endpoints. Do not commit it.
+4. Validate interpolation without printing secret values:
+
+```bash
+make worker-config
+```
+
+If `make` is unavailable on the worker machine, run the Compose command directly:
+
+```bash
+docker compose --env-file .env.worker -f compose.worker.yaml config --quiet
+```
+
+The worker Make targets pass `.env.worker` explicitly with `--env-file`.
+
+5. Start the local media worker:
+
+```bash
+make worker-up
+```
+
+Direct Compose equivalent:
+
+```bash
+docker compose --env-file .env.worker -f compose.worker.yaml up --build -d
+```
+
+6. Follow worker logs:
+
+```bash
+make worker-logs
+```
+
+Direct Compose equivalent:
+
+```bash
+docker compose --env-file .env.worker -f compose.worker.yaml logs -f
+```
+
+7. Stop the worker without deleting volumes:
+
+```bash
+make worker-down
+```
+
+Direct Compose equivalent:
+
+```bash
+docker compose --env-file .env.worker -f compose.worker.yaml down
+```
+
+## Logs and health checks
+
+- Services log JSON with `service`, timestamp, level and message fields.
+- The API container health check calls `/health/live`.
+- Worker containers use `packages.runtime.healthcheck` to verify Redis connectivity.
+- The cloud host should forward Docker logs to the selected log backend.
+- Alerts should cover API health, worker container health, Redis connectivity and disk
+  space on both the cloud host and local workstation.
+
+## End-to-end smoke test
+
+Run this after the cloud host, authenticated channel and local worker are online:
+
+1. Confirm the API is live over HTTPS.
+2. Confirm the local worker container is healthy.
+3. Create a test job through the API or n8n control workflow.
+4. Confirm the command appears in Redis Streams.
+5. Confirm the local worker consumes the command and writes the resulting event.
+6. Confirm the API or scheduler can read the result and correlate it by `correlation_id`.
+7. Record the job ID, correlation ID, timestamps and health evidence in ClickUp.

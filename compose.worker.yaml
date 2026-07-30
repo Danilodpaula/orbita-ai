@@ -1,0 +1,30 @@
+name: orbita-ai-local-worker
+
+x-worker-common: &worker-common
+  build:
+    context: .
+    dockerfile: infra/docker/Dockerfile
+  environment:
+    APP_ENV: ${APP_ENV:-production}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+    REDIS_URL: ${REDIS_URL:?REDIS_URL is required}
+    S3_ENDPOINT: ${S3_ENDPOINT:?S3_ENDPOINT is required}
+    S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}
+    S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY is required}
+    S3_BUCKET: ${S3_BUCKET:?S3_BUCKET is required}
+    S3_REGION: ${S3_REGION:-auto}
+    N8N_WEBHOOK_BASE_URL: ${N8N_WEBHOOK_BASE_URL:-}
+    TZ: ${TZ:-America/Manaus}
+  healthcheck:
+    test: ["CMD", "python", "-m", "packages.runtime.healthcheck", "redis"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 20s
+  restart: unless-stopped
+
+services:
+  media-worker:
+    <<: *worker-common
+    command: ["python", "-m", "apps.media_worker.main"]
