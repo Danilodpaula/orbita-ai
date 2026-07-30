@@ -43,10 +43,21 @@ curl -fsS https://<api-subdomain>/health/live
 
 ## HTTPS, domain and firewall
 
-- Point the chosen domain or subdomain to the public entrypoint.
-- Terminate HTTPS at the reverse proxy or managed load balancer.
-- Redirect HTTP to HTTPS once certificate issuance is confirmed.
+- Use Cloudflare Tunnel for the public API hostname so the cloud VM does not need to
+  expose application ports directly.
+- Route `api.sinalfuturo.com` to the `orbita-api` tunnel. The tunnel ingress service is
+  `http://api:8000` inside the Docker network.
+- Start the Cloudflare connector with the edge Compose file and an untracked token file:
+
+```bash
+CLOUDFLARE_TUNNEL_TOKEN_FILE=/opt/orbita-ai/secrets/cloudflare-tunnel-token \
+  docker compose -f compose.edge.yaml up -d
+```
+
+- Cloudflare terminates public HTTPS for the hostname.
 - Keep service ports for PostgreSQL, Redis and n8n closed to the public internet.
+- Keep API, PostgreSQL, Redis, MinIO and n8n Docker host port binds on `127.0.0.1`
+  unless there is an explicit reverse proxy requirement.
 - Record the exact hostname and firewall rule IDs in the ClickUp task, not credentials.
 
 ## Object storage
