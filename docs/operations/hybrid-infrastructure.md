@@ -49,11 +49,17 @@ curl -fsS https://<api-subdomain>/health/live
 
 ## Object storage
 
-- Create the production bucket in Cloudflare R2.
+- Create the production bucket `orbita-media` in Cloudflare R2.
 - Configure application credentials with the minimum bucket permissions needed by the
   media pipeline.
+- Set `S3_ENDPOINT` to the Cloudflare R2 S3 endpoint for the account:
+  `https://<account-id>.r2.cloudflarestorage.com`.
 - Set lifecycle retention for temporary render inputs and outputs separately from final
-  published assets.
+  published assets:
+  - abort incomplete multipart uploads after 7 days;
+  - expire `tmp/` objects after 7 days;
+  - expire `renders/tmp/` objects after 14 days;
+  - keep final published assets without an automatic expiration rule.
 - Keep local MinIO for development and never reuse MinIO credentials in production.
 
 ## Local worker setup

@@ -26,5 +26,6 @@ secrets/
 
 # Runtime data
 .data/
+.wrangler/
 coverage.xml
 htmlcov/
