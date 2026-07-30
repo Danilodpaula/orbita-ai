@@ -61,6 +61,9 @@ CLOUDFLARE_TUNNEL_TOKEN_FILE=/opt/orbita-ai/secrets/cloudflare-tunnel-token \
 ```
 
 - Cloudflare terminates public HTTPS for the hostname.
+- Disable Browser Integrity Check for API traffic, or replace it with explicit API
+  firewall rules. Browser checks can block non-browser POST requests before they reach
+  the service.
 - Keep service ports for PostgreSQL, Redis and n8n closed to the public internet.
 - Keep API, PostgreSQL, Redis, MinIO and n8n Docker host port binds on `127.0.0.1`
   unless there is an explicit reverse proxy requirement.
