@@ -28,7 +28,10 @@ def test_http_healthcheck_accepts_success_status(monkeypatch: Any) -> None:
 
 
 def test_healthcheck_cli_returns_zero_for_successful_http(monkeypatch: Any) -> None:
-    monkeypatch.setattr(healthcheck, "check_http", lambda _url, _timeout: True)
+    def fake_check_http(_url: str, _timeout: float) -> bool:
+        return True
+
+    monkeypatch.setattr(healthcheck, "check_http", fake_check_http)
 
     assert healthcheck.main(["--timeout", "1.5", "http", "https://api.example.test"]) == 0
 
@@ -51,6 +54,10 @@ def test_http_healthcheck_module_import_does_not_require_redis(
     monkeypatch.delitem(sys.modules, "redis", raising=False)
 
     module = importlib.reload(healthcheck)
-    monkeypatch.setattr(module, "check_http", lambda _url, _timeout: True)
+
+    def fake_check_http(_url: str, _timeout: float) -> bool:
+        return True
+
+    monkeypatch.setattr(module, "check_http", fake_check_http)
 
     assert module.main(["http", "https://api.example.test/health/live"]) == 0
