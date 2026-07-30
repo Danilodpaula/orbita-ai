@@ -51,7 +51,9 @@ curl -fsS https://<api-subdomain>/health/live
 
 - Create the production bucket `orbita-media` in Cloudflare R2.
 - Configure application credentials with the minimum bucket permissions needed by the
-  media pipeline.
+  media pipeline. Prefer an R2 token scoped to Object Read & Write on only the
+  production bucket. Do not reuse broad deployment or DNS tokens as application S3
+  credentials.
 - Set `S3_ENDPOINT` to the Cloudflare R2 S3 endpoint for the account:
   `https://<account-id>.r2.cloudflarestorage.com`.
 - Set lifecycle retention for temporary render inputs and outputs separately from final
