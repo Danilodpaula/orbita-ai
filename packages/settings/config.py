@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     s3_region: str = "auto"
 
     n8n_webhook_base_url: str = "http://localhost:5678"
+    ops_smoke_enabled: bool = False
 
 
 @lru_cache

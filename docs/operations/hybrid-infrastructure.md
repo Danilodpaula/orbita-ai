@@ -131,3 +131,21 @@ Run this after the cloud host, authenticated channel and local worker are online
 5. Confirm the local worker consumes the command and writes the resulting event.
 6. Confirm the API or scheduler can read the result and correlate it by `correlation_id`.
 7. Record the job ID, correlation ID, timestamps and health evidence in ClickUp.
+
+The API exposes an operational smoke endpoint in non-production environments. In production,
+set `OPS_SMOKE_ENABLED=true` only for the test window, then disable it again.
+
+Create the smoke job:
+
+```bash
+curl -fsS -X POST https://<api-subdomain>/ops/smoke/media-render
+```
+
+Poll the result using the returned `correlation_id`:
+
+```bash
+curl -fsS https://<api-subdomain>/ops/smoke/media-render/<correlation_id>
+```
+
+The smoke is complete when the status is `completed` and the response includes
+`media_asset_id`, `event_message_id`, `event_stream_id` and `checksum_sha256`.
