@@ -24,6 +24,8 @@ credentials only in untracked `.env` files or the target platform secret store.
 3. Keep PostgreSQL and Redis private where possible. If the local worker must reach Redis
    directly, require authentication and use a protected network path such as VPN, tunnel or
    TLS endpoint.
+   Docker host port binds should stay on `127.0.0.1` unless a reverse proxy explicitly
+   needs a public listener.
 4. Install Docker and the Compose plugin on the host.
 5. Copy the repository to the host and create the production `.env` from `.env.example`.
 6. Start only the online services on the cloud host:
