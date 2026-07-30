@@ -50,6 +50,12 @@ curl -fsS https://<api-subdomain>/health/live
 - Start the Cloudflare connector with the edge Compose file and an untracked token file:
 
 ```bash
+sudo mkdir -p /opt/orbita-ai/secrets
+sudo chown 65532:65532 /opt/orbita-ai/secrets \
+  /opt/orbita-ai/secrets/cloudflare-tunnel-token
+sudo chmod 700 /opt/orbita-ai/secrets
+sudo chmod 400 /opt/orbita-ai/secrets/cloudflare-tunnel-token
+
 CLOUDFLARE_TUNNEL_TOKEN_FILE=/opt/orbita-ai/secrets/cloudflare-tunnel-token \
   docker compose -f compose.edge.yaml up -d
 ```
