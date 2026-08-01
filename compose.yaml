@@ -1,24 +1,28 @@
 name: orbita-ai
 
+x-app-environment: &app-environment
+  APP_ENV: ${APP_ENV:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}
+  REDIS_URL: redis://redis:6379/0
+  S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY is required}
+  S3_BUCKET: ${S3_BUCKET:-orbita-media}
+  S3_REGION: ${S3_REGION:-auto}
+  N8N_WEBHOOK_BASE_URL: http://n8n:5678
+  OPS_SMOKE_ENABLED: ${OPS_SMOKE_ENABLED:-false}
+  TZ: ${TZ:-America/Manaus}
+
 x-app-common: &app-common
   build:
     context: .
     dockerfile: infra/docker/Dockerfile
-  env_file:
-    - .env
   environment:
-    APP_ENV: ${APP_ENV:-development}
-    LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}
-    REDIS_URL: redis://redis:6379/0
-    S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
-    S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}
-    S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY is required}
-    S3_BUCKET: ${S3_BUCKET:-orbita-media}
-    S3_REGION: ${S3_REGION:-auto}
-    N8N_WEBHOOK_BASE_URL: http://n8n:5678
-    TZ: ${TZ:-America/Manaus}
+    <<: *app-environment
   depends_on:
+    database-init:
+      condition: service_completed_successfully
     postgres:
       condition: service_healthy
     redis:
@@ -63,6 +67,18 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
+
+  database-init:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}
+    command: ["python", "-m", "packages.database.bootstrap"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
   minio:
     image: minio/minio:latest
@@ -114,7 +130,7 @@ services:
           "-m",
           "packages.runtime.healthcheck",
           "http",
-          "http://127.0.0.1:8000/health/live",
+          "http://127.0.0.1:8000/health/ready",
         ]
       interval: 30s
       timeout: 5s
@@ -128,6 +144,23 @@ services:
   trend-worker:
     <<: *app-common
     command: ["python", "-m", "apps.trend_worker.main"]
+    environment:
+      <<: *app-environment
+      TREND_RSS_FEEDS: ${TREND_RSS_FEEDS:-}
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
+      GOOGLE_TRENDS_PROVIDER_URL: ${GOOGLE_TRENDS_PROVIDER_URL:-}
+      TREND_CACHE_TTL_SECONDS: ${TREND_CACHE_TTL_SECONDS:-900}
+      TREND_MINIMUM_SCORE: ${TREND_MINIMUM_SCORE:-60}
+      TREND_MAXIMUM_RISK_SCORE: ${TREND_MAXIMUM_RISK_SCORE:-35}
+      TREND_MAXIMUM_AGE_HOURS: ${TREND_MAXIMUM_AGE_HOURS:-72}
+      TREND_PUBLICATIONS_PER_DAY: ${TREND_PUBLICATIONS_PER_DAY:-2}
+      TREND_WEIGHT_VELOCITY: ${TREND_WEIGHT_VELOCITY:-0.25}
+      TREND_WEIGHT_ACCELERATION: ${TREND_WEIGHT_ACCELERATION:-0.15}
+      TREND_WEIGHT_ENGAGEMENT: ${TREND_WEIGHT_ENGAGEMENT:-0.15}
+      TREND_WEIGHT_BRAZIL_RELEVANCE: ${TREND_WEIGHT_BRAZIL_RELEVANCE:-0.15}
+      TREND_WEIGHT_NICHE_RELEVANCE: ${TREND_WEIGHT_NICHE_RELEVANCE:-0.10}
+      TREND_WEIGHT_CONTENT_GAP: ${TREND_WEIGHT_CONTENT_GAP:-0.10}
+      TREND_WEIGHT_FRESHNESS: ${TREND_WEIGHT_FRESHNESS:-0.10}
 
   research-agent:
     <<: *app-common

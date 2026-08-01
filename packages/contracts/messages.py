@@ -37,6 +37,8 @@ class TopicDiscovered(ContractModel):
     title: str
     category: str
     trend_score: float = Field(ge=0, le=100)
+    source_count: int = Field(default=1, ge=1)
+    score_explanation: dict[str, float] = Field(default_factory=dict)
 
 
 class ResearchTopicRequested(ContractModel):

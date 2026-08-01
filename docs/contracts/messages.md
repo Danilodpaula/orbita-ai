@@ -26,3 +26,7 @@ Initial streams:
 
 Contract changes are additive within schema version 1. Breaking changes require a new schema
 version and a compatibility period.
+
+`topic.discovered` includes `topic_id`, title, category and trend score. Schema version 1 also
+supports the additive `source_count` and `score_explanation` fields so downstream research can
+inspect why a topic was selected.

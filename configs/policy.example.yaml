@@ -45,3 +45,17 @@ publication_gate:
     retention_potential: 10
     metadata: 5
     cost_efficiency: 5
+
+trend_radar:
+  minimum_score: 60
+  maximum_risk_score: 35
+  maximum_age_hours: 72
+  maximum_topics_per_scan: 2
+  scoring_weights:
+    velocity: 0.25
+    acceleration: 0.15
+    engagement: 0.15
+    brazil_relevance: 0.15
+    niche_relevance: 0.10
+    content_gap: 0.10
+    freshness: 0.10

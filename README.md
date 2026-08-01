@@ -32,6 +32,11 @@ API documentation: `http://localhost:8000/docs`
 n8n: `http://localhost:5678`  
 MinIO console: `http://localhost:9001`
 
+The local stack initializes the PostgreSQL schema before starting application services. Trend
+scans are submitted through `POST /commands/trend-scan` with a required `Idempotency-Key`
+header. Collector and scoring configuration is documented in
+[`docs/architecture/trend-radar.md`](docs/architecture/trend-radar.md).
+
 ## Branching
 
 `main` is the protected, releasable branch. Work is performed in short-lived branches:

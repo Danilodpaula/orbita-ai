@@ -10,6 +10,20 @@ class TopicStatus(StrEnum):
     ARCHIVED = "archived"
 
 
+class TrendCandidateStatus(StrEnum):
+    CANDIDATE = "candidate"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    IN_PRODUCTION = "in_production"
+
+
+class TrendSourceKind(StrEnum):
+    RSS = "rss"
+    YOUTUBE = "youtube"
+    GOOGLE_TRENDS_PROVIDER = "google_trends_provider"
+
+
 class SourceType(StrEnum):
     PRIMARY = "primary"
     DOCUMENTATION = "documentation"
