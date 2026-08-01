@@ -1,0 +1,21 @@
+name: orbita-ai-local-logs
+
+services:
+  vector-worker:
+    image: ${VECTOR_IMAGE:-timberio/vector:latest-alpine}
+    command: ["--config", "/etc/vector/vector.toml"]
+    user: "0:0"
+    volumes:
+      - ./configs/observability/vector-worker.toml:/etc/vector/vector.toml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - vector-worker-data:/var/lib/vector
+    healthcheck:
+      test: ["CMD", "vector", "validate", "/etc/vector/vector.toml"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  vector-worker-data:

@@ -1,0 +1,47 @@
+version: "0.1"
+
+editorial:
+  niche: "tecnologia, inteligência artificial e internet no Brasil"
+  language: "pt-BR"
+  publications_per_day: 2
+  duration_seconds:
+    minimum: 65
+    target_minimum: 72
+    target_maximum: 78
+    maximum: 85
+  video:
+    width: 1080
+    height: 1920
+
+research:
+  minimum_independent_sources: 2
+  preferred_independent_sources: 3
+  prefer_primary_source: true
+
+blocked_topics:
+  - politics
+  - elections
+  - health
+  - financial_advice
+  - gambling
+  - crimes_and_accusations
+  - ongoing_tragedies
+  - ongoing_conflicts
+  - disasters
+  - adult_content
+  - minors_exposure
+  - harassment
+  - defamation
+  - deepfakes
+  - real_person_imitation
+
+publication_gate:
+  minimum_score: 85
+  weights:
+    factual_accuracy: 25
+    originality: 20
+    compliance: 20
+    audiovisual_quality: 15
+    retention_potential: 10
+    metadata: 5
+    cost_efficiency: 5

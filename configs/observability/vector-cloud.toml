@@ -1,0 +1,30 @@
+data_dir = "/var/lib/vector"
+
+[api]
+enabled = true
+address = "0.0.0.0:8686"
+
+[sources.docker]
+type = "docker_logs"
+docker_host = "unix:///var/run/docker.sock"
+include_containers = [
+  "orbita-ai-api-1",
+  "orbita-ai-postgres-1",
+  "orbita-ai-redis-1",
+  "orbita-ai-edge-cloudflared-1",
+]
+
+[sinks.loki]
+type = "loki"
+inputs = ["docker"]
+endpoint = "http://loki:3100"
+out_of_order_action = "accept"
+
+[sinks.loki.encoding]
+codec = "json"
+
+[sinks.loki.labels]
+project = "orbita-ai"
+node = "oracle-cloud"
+container = "container_{{ container_name }}"
+stream = "stream_{{ stream }}"
