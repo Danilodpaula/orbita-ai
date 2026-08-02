@@ -2,28 +2,37 @@ import json
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Literal, cast
+from datetime import datetime
+from decimal import Decimal
+from typing import Annotated, Literal, cast
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, status
 from pydantic import BaseModel
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert
 
 from packages.contracts.messages import (
     MediaReady,
     MediaRenderRequested,
     MessageEnvelope,
     MessageType,
+    TrendScanRequested,
 )
+from packages.database.models import OutboxMessage
+from packages.database.session import database_session_factory
 from packages.observability.logging import configure_logging
 from packages.runtime.streams import (
     EVENTS_STREAM,
     MEDIA_COMMAND_STREAM,
     SMOKE_IDEMPOTENCY_PREFIX,
+    TREND_COMMAND_STREAM,
     close_redis_client,
     message_json_from_stream_fields,
     publish_envelope,
     redis_client,
 )
 from packages.settings.config import get_settings
+from packages.trends.repository import TrendRepository
 
 settings = get_settings()
 logger = configure_logging("api", settings.log_level)
@@ -45,6 +54,26 @@ class SmokeMediaRenderStatus(BaseModel):
     event_message_id: uuid.UUID | None = None
     media_asset_id: uuid.UUID | None = None
     checksum_sha256: str | None = None
+
+
+class TrendScanCreated(BaseModel):
+    status: Literal["queued"]
+    command_stream: str
+    command_message_id: uuid.UUID
+    correlation_id: uuid.UUID
+    duplicate: bool = False
+
+
+class TrendCandidateSummary(BaseModel):
+    id: uuid.UUID
+    title: str
+    category: str
+    status: str
+    source: str
+    trend_score: Decimal
+    risk_score: Decimal
+    last_seen_at: datetime
+    score_explanation: dict[str, object]
 
 
 def smoke_enabled() -> bool:
@@ -81,8 +110,119 @@ async def live() -> dict[str, str]:
 
 @app.get("/health/ready", tags=["health"])
 async def ready() -> dict[str, str]:
-    # Database, Redis and object-storage checks will be added with the adapters.
+    try:
+        session_factory = database_session_factory()
+        async with session_factory() as session:
+            await session.execute(text("SELECT 1"))
+        client = redis_client()
+        try:
+            await client.ping()  # pyright: ignore[reportUnknownMemberType]
+        finally:
+            await close_redis_client(client)
+    except Exception as exc:
+        logger.warning("readiness_check_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Required infrastructure is unavailable.",
+        ) from exc
     return {"status": "ready", "service": "api"}
+
+
+@app.post(
+    "/commands/trend-scan",
+    response_model=TrendScanCreated,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["commands"],
+)
+async def create_trend_scan(
+    request: TrendScanRequested,
+    idempotency_key: Annotated[
+        str,
+        Header(alias="Idempotency-Key", min_length=1, max_length=255),
+    ],
+) -> TrendScanCreated:
+    correlation_id = uuid.uuid4()
+    command = MessageEnvelope[TrendScanRequested](
+        message_type=MessageType.TREND_SCAN_REQUESTED,
+        producer="api",
+        correlation_id=correlation_id,
+        idempotency_key=idempotency_key,
+        payload=request,
+    )
+    session_factory = database_session_factory()
+    async with session_factory() as session, session.begin():
+        inserted_id = await session.scalar(
+            insert(OutboxMessage)
+            .values(
+                id=uuid.uuid4(),
+                message_type=command.message_type.value,
+                idempotency_key=idempotency_key,
+                payload=command.model_dump(mode="json"),
+                correlation_id=correlation_id,
+                attempt=0,
+            )
+            .on_conflict_do_nothing(index_elements=[OutboxMessage.idempotency_key])
+            .returning(OutboxMessage.id)
+        )
+        if inserted_id is None:
+            existing = await session.scalar(
+                select(OutboxMessage).where(OutboxMessage.idempotency_key == idempotency_key)
+            )
+            if existing is None:
+                raise RuntimeError("idempotent command insert did not return the existing row")
+            if existing.message_type != MessageType.TREND_SCAN_REQUESTED:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency key is already used by another command.",
+                )
+            existing_command = MessageEnvelope[TrendScanRequested].model_validate(existing.payload)
+            return TrendScanCreated(
+                status="queued",
+                command_stream=TREND_COMMAND_STREAM,
+                command_message_id=existing_command.message_id,
+                correlation_id=existing_command.correlation_id,
+                duplicate=True,
+            )
+
+    logger.info(
+        "trend_scan_queued",
+        extra={
+            "correlation_id": str(correlation_id),
+            "message_id": str(command.message_id),
+        },
+    )
+    return TrendScanCreated(
+        status="queued",
+        command_stream=TREND_COMMAND_STREAM,
+        command_message_id=command.message_id,
+        correlation_id=correlation_id,
+    )
+
+
+@app.get(
+    "/trends/candidates",
+    response_model=list[TrendCandidateSummary],
+    tags=["trends"],
+)
+async def list_trend_candidates(limit: int = 20) -> list[TrendCandidateSummary]:
+    if not 1 <= limit <= 100:
+        raise HTTPException(status_code=422, detail="Limit must be between 1 and 100.")
+    repository = TrendRepository(database_session_factory())
+    candidates = await repository.promising_candidates(limit)
+    return [
+        TrendCandidateSummary(
+            id=candidate.id,
+            title=candidate.title,
+            category=candidate.category,
+            status=candidate.status.value,
+            source=candidate.source_kind.value,
+            trend_score=candidate.trend_score,
+            risk_score=candidate.risk_score,
+            last_seen_at=candidate.last_seen_at,
+            score_explanation=candidate.score_explanation,
+        )
+        for candidate in candidates
+    ]
 
 
 @app.post(

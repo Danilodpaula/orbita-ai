@@ -27,6 +27,25 @@ class Settings(BaseSettings):
     n8n_webhook_base_url: str = "http://localhost:5678"
     ops_smoke_enabled: bool = False
 
+    trend_rss_feeds: str = ""
+    youtube_api_key: SecretStr = SecretStr("")
+    google_trends_provider_url: str = ""
+    trend_cache_ttl_seconds: int = 900
+    trend_minimum_score: float = 60.0
+    trend_maximum_risk_score: float = 35.0
+    trend_maximum_age_hours: int = 72
+    trend_publications_per_day: int = 2
+    trend_weight_velocity: float = 0.25
+    trend_weight_acceleration: float = 0.15
+    trend_weight_engagement: float = 0.15
+    trend_weight_brazil_relevance: float = 0.15
+    trend_weight_niche_relevance: float = 0.10
+    trend_weight_content_gap: float = 0.10
+    trend_weight_freshness: float = 0.10
+
+    def rss_feed_urls(self) -> list[str]:
+        return [url.strip() for url in self.trend_rss_feeds.split(",") if url.strip()]
+
 
 @lru_cache
 def get_settings() -> Settings:

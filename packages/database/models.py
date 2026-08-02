@@ -6,12 +6,14 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     Boolean,
+    Column,
     DateTime,
     Enum,
     ForeignKey,
     Integer,
     Numeric,
     String,
+    Table,
     Text,
     UniqueConstraint,
     Uuid,
@@ -28,6 +30,25 @@ from packages.domain.enums import (
     ScriptStatus,
     SourceType,
     TopicStatus,
+    TrendCandidateStatus,
+    TrendSourceKind,
+)
+
+trend_candidate_entities = Table(
+    "trend_candidate_entities",
+    Base.metadata,
+    Column(  # pyright: ignore[reportUnknownArgumentType]
+        "candidate_id",
+        Uuid,
+        ForeignKey("trend_candidates.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column(  # pyright: ignore[reportUnknownArgumentType]
+        "entity_id",
+        Uuid,
+        ForeignKey("trend_entities.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
 )
 
 
@@ -69,6 +90,108 @@ class Topic(TimestampMixin, Base):
 
     sources: Mapped[list["Source"]] = relationship(back_populates="topic")
     scripts: Mapped[list["Script"]] = relationship(back_populates="topic")
+
+
+class TrendCluster(TimestampMixin, Base):
+    __tablename__ = "trend_clusters"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    cluster_key: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    representative_title: Mapped[str] = mapped_column(String(500), nullable=False)
+
+    candidates: Mapped[list["TrendCandidate"]] = relationship(back_populates="cluster")
+
+
+class TrendEntity(TimestampMixin, Base):
+    __tablename__ = "trend_entities"
+    __table_args__ = (UniqueConstraint("normalized_name", "entity_type"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    entity_type: Mapped[str] = mapped_column(String(50), default="keyword", nullable=False)
+
+    candidates: Mapped[list["TrendCandidate"]] = relationship(
+        secondary=trend_candidate_entities,
+        back_populates="entities",
+    )
+
+
+class TrendCandidate(TimestampMixin, Base):
+    __tablename__ = "trend_candidates"
+    __table_args__ = (UniqueConstraint("source_kind", "stable_key"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    cluster_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("trend_clusters.id", ondelete="SET NULL"),
+        index=True,
+    )
+    topic_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("topics.id", ondelete="SET NULL"),
+        unique=True,
+        index=True,
+    )
+    source_kind: Mapped[TrendSourceKind] = mapped_column(
+        Enum(TrendSourceKind, name="trend_source_kind"),
+        nullable=False,
+    )
+    stable_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    external_id: Mapped[str | None] = mapped_column(String(255))
+    title: Mapped[str] = mapped_column(String(500), nullable=False)
+    normalized_title: Mapped[str] = mapped_column(String(500), nullable=False, index=True)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    author: Mapped[str | None] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(String(100), nullable=False)
+    country: Mapped[str] = mapped_column(String(2), default="BR", nullable=False)
+    language: Mapped[str] = mapped_column(String(10), default="pt-BR", nullable=False)
+    status: Mapped[TrendCandidateStatus] = mapped_column(
+        Enum(TrendCandidateStatus, name="trend_candidate_status"),
+        default=TrendCandidateStatus.CANDIDATE,
+        nullable=False,
+        index=True,
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    trend_score: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    risk_score: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    score_explanation: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    rejection_reason: Mapped[str | None] = mapped_column(Text)
+    transformation_version: Mapped[str] = mapped_column(String(50), nullable=False)
+    extra_data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+
+    cluster: Mapped[TrendCluster | None] = relationship(back_populates="candidates")
+    topic: Mapped[Topic | None] = relationship()
+    snapshots: Mapped[list["TrendSnapshot"]] = relationship(back_populates="candidate")
+    entities: Mapped[list[TrendEntity]] = relationship(
+        secondary=trend_candidate_entities,
+        back_populates="candidates",
+    )
+
+
+class TrendSnapshot(Base):
+    __tablename__ = "trend_snapshots"
+    __table_args__ = (UniqueConstraint("candidate_id", "captured_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    candidate_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("trend_candidates.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    views: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    likes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    comments: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    shares: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    rank: Mapped[int | None] = mapped_column(Integer)
+    velocity_per_hour: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False)
+    acceleration_per_hour: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False)
+    raw_metrics: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+
+    candidate: Mapped[TrendCandidate] = relationship(back_populates="snapshots")
 
 
 class Source(TimestampMixin, Base):
@@ -221,6 +344,7 @@ class OutboxMessage(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     message_type: Mapped[str] = mapped_column(String(150), nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     correlation_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(

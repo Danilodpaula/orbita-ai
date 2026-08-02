@@ -9,10 +9,28 @@ from packages.contracts.messages import MessageEnvelope
 from packages.settings.config import get_settings
 
 MEDIA_COMMAND_STREAM = "orbita.commands.media"
+TREND_COMMAND_STREAM = "orbita.commands.trend"
+RESEARCH_COMMAND_STREAM = "orbita.commands.research"
+PUBLISHER_COMMAND_STREAM = "orbita.commands.publisher"
+METRICS_COMMAND_STREAM = "orbita.commands.metrics"
 EVENTS_STREAM = "orbita.events"
 DEAD_LETTER_STREAM = "orbita.dead-letter"
 MESSAGE_FIELD = "message"
 SMOKE_IDEMPOTENCY_PREFIX = "smoke:media-render:"
+
+
+def stream_for_message_type(message_type: str) -> str:
+    if message_type == "trend.scan.requested":
+        return TREND_COMMAND_STREAM
+    if message_type == "research.topic.requested":
+        return RESEARCH_COMMAND_STREAM
+    if message_type == "media.render.requested":
+        return MEDIA_COMMAND_STREAM
+    if message_type == "publication.publish.requested":
+        return PUBLISHER_COMMAND_STREAM
+    if message_type == "metrics.collect.requested":
+        return METRICS_COMMAND_STREAM
+    return EVENTS_STREAM
 
 
 def redis_client() -> Redis:

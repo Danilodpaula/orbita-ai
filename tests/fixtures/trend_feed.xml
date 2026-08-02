@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>ORBITA integration fixture</title>
+    <item>
+      <guid>integration-ai-2026</guid>
+      <title>Nova ferramenta brasileira de inteligência artificial cresce rapidamente</title>
+      <link>http://host.docker.internal:18765/source/integration-ai-2026</link>
+      <description>Uma ferramenta brasileira de IA apresentou forte crescimento.</description>
+      <author>ORBITA Integration</author>
+      <pubDate>Sat, 01 Aug 2026 18:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>
