@@ -348,6 +348,7 @@ class MediaRepository:
                             "model": visual.model,
                             "scene_position": visual.plan.position,
                             "template": visual.plan.template.value,
+                            "style_profile": visual.plan.style_profile,
                             "prompt_hash": visual.plan.prompt_hash,
                             "source_asset_id": (
                                 str(visual.source_asset_id) if visual.source_asset_id else None

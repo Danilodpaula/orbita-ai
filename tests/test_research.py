@@ -54,9 +54,9 @@ def source(
 
 def scenes_for(script: str, source_urls: list[str]) -> list[ScriptScene]:
     words = script.split()
-    scene_count = 9
+    scene_count = 14
     base_size, remainder = divmod(len(words), scene_count)
-    durations = [9, 9, 9, 8, 8, 8, 8, 8, 8]
+    durations = [3, *([4] * 13)]
     scenes: list[ScriptScene] = []
     offset = 0
     for index in range(scene_count):
@@ -77,7 +77,6 @@ def scenes_for(script: str, source_urls: list[str]) -> list[ScriptScene]:
 
 
 def artifact(quality_score: float = 90) -> ResearchArtifact:
-    script = " ".join(["Este é um roteiro factual para o Sinal Futuro."] * 20)
     source_urls = [
         "https://example.com/documentacao",
         "https://news.example/noticia",
@@ -99,6 +98,11 @@ def artifact(quality_score: float = 90) -> ResearchArtifact:
             score=88,
         ),
     ]
+    script = (
+        hooks[0].text
+        + " "
+        + " ".join(["Este roteiro revela um fato concreto para o Sinal Futuro."] * 15)
+    )
     return ResearchArtifact(
         summary="Resumo verificável sobre a tendência tecnológica e seus efeitos no Brasil.",
         sources=[
@@ -132,7 +136,7 @@ def artifact(quality_score: float = 90) -> ResearchArtifact:
             hashtags=["#Tecnologia", "#InteligenciaArtificial", "#SinalFuturo"],
             ai_disclosure="Conteúdo produzido com apoio de IA e revisão editorial humana.",
         ),
-        estimated_duration_seconds=75,
+        estimated_duration_seconds=55,
         quality_score=quality_score,
         editorial_gate=EditorialGate(approved=True, confidence_score=92),
     )

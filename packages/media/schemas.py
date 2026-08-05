@@ -42,6 +42,7 @@ class ScenePlan:
     duration_seconds: int
     prompt: str
     prompt_hash: str
+    style_profile: str
     accent_color: str
     motion: str
 
@@ -78,10 +79,17 @@ class SpeechUsage:
     audio_output_tokens: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class TimedWord:
+    text: str
+    start_seconds: float
+    end_seconds: float
+
+
 class SceneInspection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    position: int = Field(ge=1, le=12)
+    position: int = Field(ge=1, le=18)
     approved: bool
     quality_score: float = Field(ge=0, le=100)
     contains_text_or_gibberish: bool
@@ -94,7 +102,7 @@ class SceneInspection(BaseModel):
 class VisualInspectionBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    scenes: list[SceneInspection] = Field(min_length=1, max_length=12)
+    scenes: list[SceneInspection] = Field(min_length=1, max_length=18)
 
 
 @dataclass(frozen=True, slots=True)

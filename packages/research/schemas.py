@@ -69,12 +69,12 @@ class FactualClaim(BaseModel):
 class ScriptScene(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    position: int = Field(ge=1, le=12)
+    position: int = Field(ge=1, le=18)
     narration: str = Field(min_length=15, max_length=800)
     visual_direction: str = Field(min_length=20, max_length=600)
     evidence_urls: list[str] = Field(min_length=1, max_length=4)
     on_screen_text: str = Field(default="", max_length=80)
-    duration_seconds: int = Field(ge=3, le=15)
+    duration_seconds: int = Field(ge=2, le=6)
 
 
 class EditorialGate(BaseModel):
@@ -114,10 +114,10 @@ class ResearchArtifact(BaseModel):
     factual_claims: list[FactualClaim] = Field(min_length=2, max_length=15)
     hooks: list[ScriptHook] = Field(min_length=3, max_length=3)
     selected_hook: str = Field(min_length=15, max_length=220)
-    script: str = Field(min_length=300, max_length=4_000)
-    scenes: list[ScriptScene] = Field(min_length=8, max_length=12)
+    script: str = Field(min_length=240, max_length=3_000)
+    scenes: list[ScriptScene] = Field(min_length=14, max_length=18)
     publication_metadata: PublicationMetadata
-    estimated_duration_seconds: int = Field(ge=65, le=85)
+    estimated_duration_seconds: int = Field(ge=50, le=65)
     quality_score: float = Field(
         ge=0,
         le=100,
@@ -145,8 +145,14 @@ class ResearchArtifact(BaseModel):
             raise ValueError("claims and scenes may reference only declared source URLs")
         if self.selected_hook not in {hook.text for hook in self.hooks}:
             raise ValueError("selected hook must be one of the proposed hooks")
+        if len(self.selected_hook.split()) > 12:
+            raise ValueError("selected hook must contain at most 12 words")
+        if not self.script.casefold().startswith(self.selected_hook.casefold()):
+            raise ValueError("approved script must start with the selected hook")
         if [scene.position for scene in self.scenes] != list(range(1, len(self.scenes) + 1)):
             raise ValueError("scene positions must be sequential")
+        if self.scenes[0].duration_seconds > 3:
+            raise ValueError("opening scene must last no more than three seconds")
         scene_words = " ".join(scene.narration for scene in self.scenes).split()
         if scene_words != self.script.split():
             raise ValueError("scene narration must reproduce the approved script exactly")

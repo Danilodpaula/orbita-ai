@@ -34,19 +34,22 @@ def _escape_drawtext(value: str) -> str:
 
 
 def _motion_filter(motion: str, width: int, height: int) -> str:
-    zoom = "min(zoom+0.00065,1.10)"
+    zoom = "min(zoom+0.0012,1.18)"
     x = "iw/2-(iw/zoom/2)"
     y = "ih/2-(ih/zoom/2)"
     if motion == "punch_in":
-        zoom = "min(zoom+0.0016,1.16)"
+        zoom = "min(zoom+0.0032,1.26)"
     elif motion == "zoom_out":
-        zoom = "if(eq(on,1),1.12,max(1.0,zoom-0.0007))"
+        zoom = "if(eq(on,1),1.22,max(1.0,zoom-0.0014))"
+    elif motion == "drift_zoom":
+        zoom = "min(zoom+0.0015,1.20)"
+        x = "min((iw-iw/zoom),on*0.75)"
     elif motion == "pan_right":
-        x = "min((iw-iw/zoom),on*0.45)"
+        x = "min((iw-iw/zoom),on*0.95)"
     elif motion == "pan_left":
-        x = "max(0,(iw-iw/zoom)-on*0.45)"
+        x = "max(0,(iw-iw/zoom)-on*0.95)"
     elif motion == "pan_up":
-        y = "max(0,(ih-ih/zoom)-on*0.35)"
+        y = "max(0,(ih-ih/zoom)-on*0.80)"
     return f"zoompan=z='{zoom}':x='{x}':y='{y}':d=1:s={width}x{height}:fps=30"
 
 
@@ -174,28 +177,26 @@ class FFmpegRenderer:
         filters: list[str] = []
         for index, (plan, duration) in enumerate(zip(scene_plans, scene_durations, strict=True)):
             motion = _motion_filter(plan.motion, width, height)
-            fade_out = max(duration - 0.28, 0.0)
             scene_text = _escape_drawtext(plan.on_screen_text.upper())
             filters.append(
                 f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},{motion},trim=duration={duration:.3f},setpts=PTS-STARTPTS,"
-                f"fade=t=in:st=0:d=0.22,fade=t=out:st={fade_out:.3f}:d=0.28,"
-                f"drawbox=x=0:y=0:w=iw:h={THEME.top_safe_px}:color={THEME.background}@0.72:t=fill,"
-                f"drawbox=x=58:y=64:w=12:h=58:color={plan.accent_color}@1:t=fill,"
-                "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
-                "text='SINAL FUTURO':fontcolor=white:fontsize=29:x=88:y=76,"
-                "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
-                f"text='{scene_text}':fontcolor=white:fontsize=47:x=70:y=235:"
-                f"box=1:boxcolor={THEME.background}@0.64:boxborderw=20[v{index}]"
+                "eq=saturation=1.06:contrast=1.03,noise=alls=2:allf=t+u,"
+                f"drawbox=x=54:y=70:w=10:h=42:color={plan.accent_color}@1:t=fill,"
+                "drawtext=font='Montserrat SemiBold':"
+                "text='SINAL FUTURO':fontcolor=white:fontsize=25:x=82:y=76,"
+                "drawtext=font='Montserrat SemiBold':"
+                f"text='{scene_text}':fontcolor=white:fontsize=43:x=64:y=178:"
+                f"box=1:boxcolor={THEME.background}@0.54:boxborderw=16[v{index}]"
             )
         filters.append(
             "".join(f"[v{index}]" for index in range(len(scene_paths)))
             + f"concat=n={len(scene_paths)}:v=1:a=0[sequence]"
         )
         subtitle_filter = (
-            f"subtitles={subtitle_path.name}:force_style='FontName=DejaVu Sans,FontSize=11,"
-            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00101010,BackColour=&H90080B14,"
-            "BorderStyle=3,Outline=2,Shadow=0,Alignment=2,MarginL=14,MarginR=22,MarginV=48'"
+            f"subtitles={subtitle_path.name}:force_style='FontName=Montserrat SemiBold,FontSize=15,"
+            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00101010,BackColour=&H00000000,"
+            "BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginL=16,MarginR=24,MarginV=48'"
         )
         filters.append(f"[sequence]{subtitle_filter}[vout]")
         tempo = source_duration / target_duration

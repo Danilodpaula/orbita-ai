@@ -64,8 +64,8 @@ class MediaRenderRequested(ContractModel):
     script_id: uuid.UUID
     width: int = 1080
     height: int = 1920
-    minimum_duration_seconds: int = 65
-    maximum_duration_seconds: int = 85
+    minimum_duration_seconds: int = 50
+    maximum_duration_seconds: int = 65
 
 
 class MediaReady(ContractModel):

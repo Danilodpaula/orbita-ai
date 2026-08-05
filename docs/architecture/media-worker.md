@@ -10,7 +10,7 @@ generate bounded assets.
    `media.render.requested` command and its `processed_messages` marker.
 2. The media worker acquires a PostgreSQL processing lease and verifies object storage before
    making paid calls.
-3. The approved script is expanded into 8–12 scene plans. Template selection is deterministic
+3. The approved script is expanded into 14–18 scene plans. Template selection is deterministic
    and uses the opener, context, list, comparison, data, timeline, map and conclusion families.
 4. Each plan is resolved from the reusable visual catalog or generated as a portrait editorial
    image. Paid image calls have bounded concurrency.
@@ -23,12 +23,12 @@ generate bounded assets.
 7. A Portuguese voiceover is generated before paid visual calls so an audio failure cannot
    duplicate an entire scene batch. Its returned transcript must preserve the approved script
    exactly. Long narration receives a five-minute request budget, and the approved Cedar
-   treatment receives a deterministic 1.08 tempo adjustment. Audio outside the safe 0.75–1.25
+   treatment receives a deterministic 1.16 tempo adjustment. Audio outside the safe 0.75–1.25
    timeline-adjustment range is rejected before any scene generation.
-8. FFmpeg creates proportional captions and a 1080x1920 H.264/AAC timeline with scene-aware
-   camera motion, short fades, a high-motion opening, a low-volume procedural music bed and a
-   separate thumbnail. Caption margins are expressed in ASS play-resolution units so the
-   platform safe zone remains visible instead of being mistaken for canvas pixels.
+8. Whisper word timestamps align short Montserrat captions to the adjusted voice before visual
+   calls. FFmpeg creates a 1080x1920 H.264/AAC timeline with fast cuts, scene-aware camera motion,
+   a high-motion opening, a low-volume procedural music bed and a separate thumbnail. Caption
+   margins are expressed in ASS play-resolution units so the platform safe zone remains visible.
 9. Scene images, voiceover, subtitles, thumbnail and video are uploaded under stable keys.
    Asset rows, usage records, cost, `media.ready` and the processed command commit atomically;
    Redis is acknowledged only after that commit.
@@ -42,7 +42,7 @@ command.
 - `MEDIA_TTS_MODEL`: the production default is the pinned speech-endpoint snapshot
   `gpt-4o-mini-tts-2025-12-15`. This route accepts the approved Cedar voice and style
   instructions while preserving the supplied script as direct TTS input.
-- `MEDIA_TTS_VOICE` and `MEDIA_TTS_SPEED`: default to the approved `cedar` and `1.08`.
+- `MEDIA_TTS_VOICE` and `MEDIA_TTS_SPEED`: default to the approved `cedar` and `1.16`.
 - `MEDIA_TTS_INSTRUCTIONS`: runtime Sinal Futuro voice direction.
 - `MEDIA_IMAGE_MODEL` and `MEDIA_IMAGE_QUALITY`: portrait scene generation settings.
 - `MEDIA_VISION_MODEL`: batched visual-policy inspection.
@@ -78,7 +78,7 @@ automatically evicted from reuse queries. See
 
 A successful production smoke requires:
 
-- 8–12 ready scene assets plus voice, subtitle, thumbnail and video checksums;
+- 14–18 ready scene assets plus voice, word-aligned subtitle, thumbnail and video checksums;
 - origin, license, prompt hash, perceptual hash, theme and inspection evidence per image;
 - a decodable 1080x1920 H.264/AAC video between the command duration bounds;
 - a thumbnail, changing scenes, captions and an audible but subordinate music bed;

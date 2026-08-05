@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends --yes ffmpeg fonts-dejavu-core \
+    && apt-get install --no-install-recommends --yes ffmpeg fonts-dejavu-core fonts-montserrat \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir "uv>=0.11,<1"

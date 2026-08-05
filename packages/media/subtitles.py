@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import re
 
-MAX_WORDS_PER_CAPTION = 8
+from packages.media.schemas import TimedWord
+
+MAX_WORDS_PER_CAPTION = 5
+MAX_CAPTION_SECONDS = 1.8
 
 
 def _timestamp(seconds: float) -> str:
@@ -37,4 +40,30 @@ def build_srt(script: str, duration_seconds: float) -> str:
         )
         blocks.append(f"{index}\n{_timestamp(cursor)} --> {_timestamp(end)}\n{chunk}\n")
         cursor = end
+    return "\n".join(blocks)
+
+
+def build_aligned_srt(words: tuple[TimedWord, ...], *, time_scale: float = 1.0) -> str:
+    if not words:
+        raise ValueError("aligned words cannot be empty")
+    if time_scale <= 0:
+        raise ValueError("caption time scale must be positive")
+    groups: list[list[TimedWord]] = []
+    current: list[TimedWord] = []
+    for word in words:
+        current.append(word)
+        elapsed = word.end_seconds - current[0].start_seconds
+        sentence_end = bool(re.search(r"[.!?…]$", word.text))
+        if len(current) >= MAX_WORDS_PER_CAPTION or elapsed >= MAX_CAPTION_SECONDS or sentence_end:
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+
+    blocks: list[str] = []
+    for index, group in enumerate(groups, start=1):
+        start = max((group[0].start_seconds - 0.04) * time_scale, 0.0)
+        end = max((group[-1].end_seconds + 0.08) * time_scale, start + 0.25)
+        text = " ".join(word.text.strip() for word in group).strip()
+        blocks.append(f"{index}\n{_timestamp(start)} --> {_timestamp(end)}\n{text}\n")
     return "\n".join(blocks)

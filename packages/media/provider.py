@@ -16,25 +16,29 @@ from packages.media.schemas import (
     SceneInspection,
     ScenePlan,
     SpeechUsage,
+    TimedWord,
     VisualInspectionBatch,
 )
 
 VOICE_DIRECTION = """Fale em português brasileiro para uma única pessoa sentada à sua frente.
 Você não está narrando, anunciando nem apresentando um programa: está contando algo interessante
-que acabou de entender. Use voz adulta, próxima, sóbria e calorosa, com energia contida e
-curiosidade genuína. O ritmo deve ser conversacional e levemente irregular: algumas ideias fluem
-e outras recebem uma micro-pausa antes da informação importante. Não pause mecanicamente em toda
-vírgula. Varie discretamente a duração das frases e a intensidade das palavras, sem criar uma
-melodia repetitiva. Evite voz impostada, sorriso permanente, tom de telejornal, publicidade,
-trailer, aula ou podcast genérico. Permita respirações e ataques de frase naturais, sem gaguejar.
-Trate ressalvas com cautela, sem dramatização. Pronuncie termos técnicos com clareza e preserve
-exatamente todas as palavras do roteiro."""
+que acabou de descobrir. Entre já na primeira frase, com curiosidade urgente e energia presente.
+Use voz adulta, próxima e calorosa. O ritmo é ágil e conversacional, com frases curtas, ataques
+firmes e pausas apenas quando ajudam uma revelação. A primeira frase deve soar como uma descoberta,
+não como introdução. Varie intensidade e velocidade sem criar melodia repetitiva. Evite voz
+impostada, lenta, solene, publicitária, teatral, de telejornal, aula ou podcast genérico. Não
+alongue finais de frase. Pronuncie termos técnicos com clareza e preserve exatamente todas as
+palavras do roteiro."""
 
 INSPECTION_INSTRUCTIONS = """Você é o gate visual do Sinal Futuro. Inspecione cada imagem na ordem
 recebida. Reprove imagens com qualquer palavra, letra, número, texto deformado, logotipo, marca
 d'água, interface copiada, pessoa real reconhecível, celebridade, personagem protegido, conteúdo
-sexual, violência gráfica ou faixa inferior central ocupada demais para legendas. Avalie apenas o
-que está visível; não infira intenção. Retorne exatamente uma avaliação para cada posição."""
+sexual, violência gráfica ou faixa inferior central ocupada demais para legendas. Também reprove
+qualidade estética genérica ou obviamente sintética: 3D plástico, robô humanoide clichê, cérebro
+brilhante, holograma, circuito neon, elementos sem coerência, excesso de detalhe, anatomia ou
+perspectiva defeituosa, textura borrada e composição sem ponto focal. Para aprovar, exija acabamento
+editorial, textura convincente, paleta controlada, leitura imediata e qualidade mínima 85. Avalie
+apenas o que está visível; não infira intenção. Retorne exatamente uma avaliação por posição."""
 
 
 def _spoken_words(value: str) -> list[str]:
@@ -49,6 +53,14 @@ class MediaProvider(Protocol):
     async def generate_voiceover(
         self, context: MediaContext, *, idempotency_key: str
     ) -> GeneratedVoiceover: ...
+
+    async def align_voiceover(
+        self,
+        audio: bytes,
+        script: str,
+        *,
+        idempotency_key: str,
+    ) -> tuple[TimedWord, ...]: ...
 
     async def generate_visual(
         self,
@@ -174,6 +186,39 @@ class OpenAIMediaProvider:
             voice=self._tts_voice,
             usage=speech_usage,
         )
+
+    async def align_voiceover(
+        self,
+        audio: bytes,
+        script: str,
+        *,
+        idempotency_key: str,
+    ) -> tuple[TimedWord, ...]:
+        transcription = await self._client.audio.transcriptions.create(
+            model="whisper-1",
+            file=("voiceover.mp3", audio, "audio/mpeg"),
+            language="pt",
+            prompt=script,
+            response_format="verbose_json",
+            timestamp_granularities=["word"],
+            temperature=0,
+            extra_headers={"Idempotency-Key": f"{idempotency_key}:alignment"},
+        )
+        words = getattr(transcription, "words", None)
+        if not words:
+            raise RuntimeError("voice alignment did not return word timestamps")
+        aligned = tuple(
+            TimedWord(
+                text=str(word.word).strip(),
+                start_seconds=float(word.start),
+                end_seconds=float(word.end),
+            )
+            for word in words
+            if str(word.word).strip()
+        )
+        if not aligned:
+            raise RuntimeError("voice alignment returned no spoken words")
+        return aligned
 
     async def generate_visual(
         self,

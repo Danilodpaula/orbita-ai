@@ -9,16 +9,16 @@ from packages.media.schemas import MediaContext, SceneContext, ScenePlan, SceneT
 
 @dataclass(frozen=True, slots=True)
 class BrandTheme:
-    name: str = "sinal-futuro-v1"
-    background: str = "#080B14"
-    foreground: str = "#F7FAFF"
-    cyan: str = "#2DE2E6"
-    violet: str = "#7A5CFF"
-    amber: str = "#FFB347"
+    name: str = "sinal-futuro-v3"
+    background: str = "#071A18"
+    foreground: str = "#FFF9EE"
+    cyan: str = "#105DFF"
+    violet: str = "#9D75FF"
+    amber: str = "#FF5A36"
     top_safe_px: int = 180
     right_safe_px: int = 120
     bottom_safe_px: int = 360
-    font: str = "DejaVu Sans"
+    font: str = "Montserrat"
 
 
 THEME = BrandTheme()
@@ -82,13 +82,13 @@ def _template_for(scene: SceneContext, total: int) -> SceneTemplate:
 def _motion_for(template: SceneTemplate) -> str:
     return {
         SceneTemplate.OPENER: "punch_in",
-        SceneTemplate.CONTEXT: "slow_zoom",
+        SceneTemplate.CONTEXT: "drift_zoom",
         SceneTemplate.LIST: "pan_right",
         SceneTemplate.COMPARISON: "pan_left",
         SceneTemplate.DATA: "zoom_out",
         SceneTemplate.TIMELINE: "pan_up",
         SceneTemplate.MAP: "pan_right",
-        SceneTemplate.CONCLUSION: "slow_zoom",
+        SceneTemplate.CONCLUSION: "drift_zoom",
     }[template]
 
 
@@ -105,25 +105,65 @@ def _accent_for(template: SceneTemplate) -> str:
     return THEME.amber
 
 
+STYLE_PROFILES = (
+    (
+        "halftone-editorial",
+        "gravura editorial contemporânea com retícula halftone visível, grão de impressão, "
+        "azul-cobalto dominante, verde profundo e pequenos acentos coral",
+    ),
+    (
+        "textile-relief",
+        "paisagem conceitual construída em bordado e fios espessos, relevo tátil, sombras "
+        "naturais, verde-musgo, creme, azul-petróleo e amarelo-girassol",
+    ),
+    (
+        "macro-material",
+        "fotografia macro editorial de material orgânico ou tecido, foco seletivo, luz lateral "
+        "quente, textura real e composição abstrata sofisticada",
+    ),
+    (
+        "archival-collage",
+        "colagem gráfica de gravura histórica e formas contemporâneas, impressão em duas ou três "
+        "cores, detalhes pontilhados e contraste elegante",
+    ),
+    (
+        "luminous-landscape",
+        "paisagem surreal minimalista com volumes simples, horizonte amplo, grão analógico, cores "
+        "ousadas porém harmônicas e um único ponto focal luminoso",
+    ),
+)
+
+
+def _style_for(position: int, template: SceneTemplate) -> tuple[str, str]:
+    offset = 1 if template in {SceneTemplate.DATA, SceneTemplate.COMPARISON} else 0
+    return STYLE_PROFILES[(position - 1 + offset) % len(STYLE_PROFILES)]
+
+
 def plan_scenes(context: MediaContext) -> tuple[ScenePlan, ...]:
-    if not 8 <= len(context.scenes) <= 12:
-        raise VisualPolicyError("media rendering requires between 8 and 12 planned scenes")
+    if not 14 <= len(context.scenes) <= 18:
+        raise VisualPolicyError("media rendering requires between 14 and 18 planned scenes")
     plans: list[ScenePlan] = []
     total = len(context.scenes)
     for scene in context.scenes:
         template = _template_for(scene, total)
         direction = _redact_protected_terms(scene.visual_direction)
+        style_name, style_description = _style_for(scene.position, template)
         prompt = (
-            "Ilustração editorial vertical 9:16 para o Sinal Futuro, publicação brasileira de "
-            "tecnologia. Estética documental contemporânea, composição cinematográfica, textura "
-            "natural, iluminação realista e contraste forte. "
+            "Imagem editorial vertical 9:16 para o Sinal Futuro, publicação brasileira de "
+            "tecnologia. Crie uma peça visual autoral, simples e memorável, com um ponto focal "
+            "claro, profundidade em camadas e espaço negativo. "
             f"Tema geral: {_redact_protected_terms(context.topic_title)}. "
             f"Cena {scene.position} de {total}, estrutura visual {template.value}: {direction}. "
-            f"Acento cromático {_accent_for(template)} sobre fundo escuro. "
-            "Reserve a faixa inferior central para legendas e as bordas superior e direita para "
-            "interfaces de plataformas. Não inclua palavras, letras, números, logotipos, marcas "
+            f"Direção estética {style_name}: {style_description}. "
+            f"Use {_accent_for(template)} como acento, com no máximo quatro cores principais. "
+            "A imagem deve parecer produzida com uma técnica física e direção de arte humana, "
+            "não uma renderização digital genérica. Reserve a faixa inferior central para "
+            "legendas e as bordas superior e direita para interfaces de plataformas. Não inclua "
+            "palavras, letras, números, logotipos, marcas "
             "d'água, interfaces copiadas, pessoas reais reconhecíveis, celebridades ou personagens "
-            "protegidos. Não simule uma captura de tela."
+            "protegidos. Evite robôs humanoides, cérebros brilhantes, hologramas, circuitos neon, "
+            "interfaces flutuantes, 3D plástico, excesso de objetos, simetria perfeita e aparência "
+            "de banco de imagens. Não simule uma captura de tela."
         )
         prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         plans.append(
@@ -137,6 +177,7 @@ def plan_scenes(context: MediaContext) -> tuple[ScenePlan, ...]:
                 duration_seconds=scene.duration_seconds,
                 prompt=prompt,
                 prompt_hash=prompt_hash,
+                style_profile=style_name,
                 accent_color=_accent_for(template),
                 motion=_motion_for(template),
             )

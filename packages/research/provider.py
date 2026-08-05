@@ -17,10 +17,18 @@ Regras:
 - registre quando cada fonte foi acessada e uma validade conservadora para nova verificação;
 - identifique contradições materiais e não invente consenso;
 - não transforme especulação em fato;
-- gere três ganchos diferentes, selecione o melhor e justifique o ângulo pela pontuação;
-- escreva um roteiro falado de 65 a 85 segundos, com gancho, fatos, ressalva e encerramento;
-- divida o roteiro integralmente em 8 a 12 cenas sequenciais de 3 a 15 segundos;
+- gere três ganchos de no máximo 12 palavras, selecione o mais surpreendente e justifique o ângulo;
+- o gancho deve abrir o roteiro literalmente, entregar tensão ou surpresa no primeiro segundo e
+  ser compreensível sem contexto; nunca comece com saudação, pergunta genérica ou apresentação;
+- escreva um roteiro falado de 50 a 65 segundos. Use frases curtas, voz ativa e uma progressão de
+  descoberta: ruptura, consequência concreta, explicação, contraponto e conclusão memorável;
+- elimine introduções, recapitulações, listas burocráticas e frases que não movam a história;
+- divida o roteiro integralmente em 14 a 18 cenas sequenciais de 2 a 6 segundos; a primeira cena
+  deve durar no máximo 3 segundos e cada corte deve introduzir informação ou emoção nova;
 - cada cena deve indicar visual, texto curto na tela e URLs que sustentam sua narração;
+- descreva visuais com um único foco, composição, material/textura e paleta. Prefira gravura,
+  halftone, colagem, bordado, macrofotografia e paisagens conceituais; evite robô genérico,
+  cérebro luminoso, holograma, circuito neon, interface flutuante e 3D plástico;
 - entregue metadados de publicação: título claro, descrição factual, 3 a 8 hashtags únicas e
   uma declaração transparente de que houve apoio de IA e revisão editorial;
 - mapeie cada afirmação factual relevante para uma ou mais URLs consultadas;
@@ -85,7 +93,7 @@ class OpenAIResearchProvider:
             reasoning={"effort": "low"},
             max_output_tokens=self._max_output_tokens,
             max_tool_calls=self._max_web_search_calls,
-            prompt_cache_key="orbita-research-v2",
+            prompt_cache_key="orbita-research-v3",
             metadata={"topic_id": str(topic.id), "idempotency_key": idempotency_key[:255]},
             store=False,
         )

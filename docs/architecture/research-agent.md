@@ -13,7 +13,7 @@ ORBITA AI owns validation, pricing, state transitions, idempotency and persisten
    recorded in `processed_messages` is treated as complete without another provider call.
 4. The provider uses the Responses API with web search and a strict structured-output schema.
    The artifact must contain at least two independent source domains, three hook alternatives,
-   auditable factual claims, a 65-to-85-second script and 8-to-12 evidence-linked scenes.
+   auditable factual claims, a 50-to-65-second script and 14-to-18 evidence-linked scenes.
 5. Sources, script, provider usage, topic state, `research.completed`, `script.ready` and the
    processed-message marker commit in one database transaction.
 6. Redis is acknowledged only after that transaction commits. Permanent provider or schema

@@ -2,20 +2,23 @@
 
 ## Sinal Futuro identity
 
-The `sinal-futuro-v1` theme is the canonical vertical-video identity:
+The `sinal-futuro-v3` theme is the canonical vertical-video identity:
 
-- dark background `#080B14`, white foreground `#F7FAFF`;
-- cyan `#2DE2E6`, violet `#7A5CFF` and amber `#FFB347` accents;
-- DejaVu Sans typography in the renderer;
+- deep green-black background `#071A18`, warm ivory foreground `#FFF9EE`;
+- cobalt `#105DFF`, violet `#9D75FF` and coral `#FF5A36` accents;
+- Montserrat SemiBold typography for overlays and word-aligned captions;
 - safe zones of 180 px at the top, 120 px at the right and 360 px at the bottom of the
   1080x1920 canvas;
-- restrained 0.35-second fades and template-specific pan/zoom motion;
+- fast cuts and assertive template-specific pan/zoom motion;
 - a visually assertive opener in the first three seconds.
 
 The planner supports opener, context, list, comparison, data/graph, timeline, map and
-conclusion structures. It selects a template from scene meaning and position and maintains at
-least six visual structures in a normal eight-scene package. Generated imagery must leave a
-clear caption region and cannot contain embedded text, copied interfaces, logos or watermarks.
+conclusion structures across 14–18 scenes. It rotates five art-direction families: halftone
+editorial print, textile relief, macro material photography, archival collage and luminous
+landscape. Each uses a limited palette, tactile texture, negative space and one focal point.
+Generic AI clichés such as humanoid robots, glowing brains, neon circuits, holograms, floating
+interfaces and glossy plastic 3D are forbidden. Generated imagery must leave a clear caption
+region and cannot contain embedded text, copied interfaces, logos or watermarks.
 
 ## Safety and rights
 
@@ -52,7 +55,9 @@ retention operation and must not be coupled to routine cache eviction.
 
 - Corrupt, undersized or wrongly shaped images are rejected locally.
 - Policy failures or high visual similarity use the matching branded procedural component.
-- Image-provider failure uses a local component for only the affected scene.
+- Image-provider failure uses a local component for only the affected scene. At most one fallback
+  per seven scenes is allowed; a package above that limit fails instead of publishing a visually
+  degraded video.
 - Inspection-provider failure replaces every unverified generated scene locally.
 - Storage readiness is checked before any paid generation.
 

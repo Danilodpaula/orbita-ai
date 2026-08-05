@@ -32,10 +32,11 @@ from packages.media.schemas import (
     StoredAsset,
 )
 from packages.media.storage import ObjectStorage
-from packages.media.subtitles import build_srt
+from packages.media.subtitles import build_aligned_srt
 from packages.media.visual_identity import THEME, plan_scenes
 
 ONE_MILLION = Decimal(1_000_000)
+MIN_VISUAL_QUALITY_SCORE = 85
 
 
 class MediaQualityError(RuntimeError):
@@ -266,10 +267,13 @@ class MediaService:
                 perceptual_distance(visual.perceptual_hash, candidate) <= self._similarity_distance
                 for candidate in (*recent_hashes, *accepted_hashes)
             )
-            if not inspection.approved or too_similar:
+            quality_rejected = inspection.quality_score < MIN_VISUAL_QUALITY_SCORE
+            if not inspection.approved or quality_rejected or too_similar:
                 fallback = render_fallback_visual(visual.plan)
                 local = inspect_image(fallback)
                 reasons = list(inspection.rejection_reasons)
+                if quality_rejected:
+                    reasons.append("qualidade estética abaixo de 85")
                 if too_similar:
                     reasons.append("similaridade visual acima do limite")
                 visual = replace(
@@ -297,6 +301,13 @@ class MediaService:
                 visual = replace(visual, inspection=inspection)
             accepted_hashes.append(visual.perceptual_hash)
             gated.append(visual)
+        fallback_count = sum(visual.model == "orbita-fallback-v1" for visual in gated)
+        maximum_fallbacks = max(1, len(gated) // 7)
+        if fallback_count > maximum_fallbacks:
+            raise MediaQualityError(
+                f"visual quality gate rejected the package: {fallback_count} fallbacks exceed "
+                f"the limit of {maximum_fallbacks}"
+            )
         return tuple(gated), inspection_usage
 
     @staticmethod
@@ -352,6 +363,20 @@ class MediaService:
                     raise MediaQualityError(
                         "voiceover duration is outside the safe timeline adjustment range"
                     )
+                target_duration = min(
+                    max(source_duration, command.payload.minimum_duration_seconds),
+                    command.payload.maximum_duration_seconds,
+                )
+                aligned_words = await self._provider.align_voiceover(
+                    audio_path.read_bytes(),
+                    context.script,
+                    idempotency_key=command.idempotency_key,
+                )
+                subtitle_bytes = build_aligned_srt(
+                    aligned_words,
+                    time_scale=target_duration / source_duration,
+                ).encode("utf-8")
+                subtitle_path.write_bytes(subtitle_bytes)
                 visuals = await self._resolve_visuals(
                     context,
                     plans,
@@ -366,13 +391,7 @@ class MediaService:
                     visuals=visuals,
                     inspection_usage=inspection_usage,
                 )
-                target_duration = min(
-                    max(source_duration, command.payload.minimum_duration_seconds),
-                    command.payload.maximum_duration_seconds,
-                )
                 scene_durations = self._scaled_scene_durations(plans, target_duration)
-                subtitle_bytes = build_srt(context.script, target_duration).encode("utf-8")
-                subtitle_path.write_bytes(subtitle_bytes)
                 scene_paths: list[Path] = []
                 for visual in generated.visuals:
                     path = directory / f"scene-{visual.plan.position:02}.png"
@@ -469,6 +488,7 @@ class MediaService:
                             "model": visual.model,
                             "theme": THEME.name,
                             "template": visual.plan.template.value,
+                            "style_profile": visual.plan.style_profile,
                             "scene_position": visual.plan.position,
                             "prompt_hash": visual.plan.prompt_hash,
                             "perceptual_hash": visual.perceptual_hash,

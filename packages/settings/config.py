@@ -48,13 +48,13 @@ class Settings(BaseSettings):
 
     media_tts_model: str = "gpt-4o-mini-tts-2025-12-15"
     media_tts_voice: str = "cedar"
-    media_tts_speed: float = 1.08
+    media_tts_speed: float = 1.16
     media_tts_instructions: str = ""
     media_tts_cost_usd_per_million_characters: Decimal = Decimal("15.00")
     media_tts_text_input_cost_usd_per_million: Decimal = Decimal("2.50")
     media_tts_audio_output_cost_usd_per_million: Decimal = Decimal("64.00")
     media_image_model: str = "gpt-image-2"
-    media_image_quality: str = "low"
+    media_image_quality: str = "high"
     media_image_text_input_cost_usd_per_million: Decimal = Decimal("5.00")
     media_image_input_cost_usd_per_million: Decimal = Decimal("8.00")
     media_image_output_cost_usd_per_million: Decimal = Decimal("30.00")

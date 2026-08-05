@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+import io
 import uuid
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image, ImageDraw
 
 from packages.contracts.messages import (
     MediaRenderRequested,
@@ -29,16 +31,17 @@ from packages.media.schemas import (
     SceneContext,
     SceneInspection,
     SpeechUsage,
+    TimedWord,
 )
 from packages.media.service import MediaQualityError, MediaService
-from packages.media.subtitles import build_srt, caption_chunks
+from packages.media.subtitles import build_aligned_srt, build_srt, caption_chunks
 from packages.media.visual_identity import plan_scenes
 from packages.runtime.pipeline_coordinator import PipelineCoordinator
 
 
 def media_context() -> MediaContext:
     narrations = tuple(
-        " ".join(f"palavra{position}_{index}" for index in range(15)) for position in range(1, 9)
+        " ".join(f"palavra{position}_{index}" for index in range(8)) for position in range(1, 15)
     )
     scenes = tuple(
         SceneContext(
@@ -55,9 +58,9 @@ def media_context() -> MediaContext:
             ),
             evidence_urls=(f"https://example.com/{position}",),
             on_screen_text=f"Ponto {position}",
-            duration_seconds=9,
+            duration_seconds=3 if position == 1 else 4,
         )
-        for position in range(1, 9)
+        for position in range(1, 15)
     )
     return MediaContext(
         topic_id=uuid.uuid4(),
@@ -85,23 +88,35 @@ def media_command(context: MediaContext) -> MessageEnvelope[MediaRenderRequested
 
 def test_subtitles_are_chunked_and_cover_the_full_duration() -> None:
     script = " ".join(f"palavra{index}" for index in range(18))
-    assert [len(chunk.split()) for chunk in caption_chunks(script)] == [8, 8, 2]
+    assert [len(chunk.split()) for chunk in caption_chunks(script)] == [5, 5, 5, 3]
     srt = build_srt(script, 65)
     assert "00:00:00,000 -->" in srt
     assert "00:01:05,000" in srt
+
+    aligned = build_aligned_srt(
+        (
+            TimedWord("Agora", 0.12, 0.42),
+            TimedWord("mudou.", 0.45, 0.91),
+            TimedWord("Veja", 1.18, 1.48),
+            TimedWord("por quê.", 1.52, 2.05),
+        )
+    )
+    assert "00:00:00,080 --> 00:00:00,990" in aligned
+    assert "Agora mudou." in aligned
 
 
 def test_visual_planner_creates_varied_safe_scene_templates() -> None:
     context = media_context()
     plans = plan_scenes(context)
 
-    assert len(plans) == 8
+    assert len(plans) == 14
     assert plans[0].template.value == "opener"
     assert plans[-1].template.value == "conclusion"
     assert len({plan.template for plan in plans}) >= 6
     assert any(plan.template.value == "map" for plan in plans)
     assert all("Não inclua palavras" in plan.prompt for plan in plans)
     assert all(len(plan.prompt_hash) == 64 for plan in plans)
+    assert len({plan.style_profile for plan in plans}) == 5
 
 
 def test_fallback_visual_is_valid_and_templates_are_visually_distinct() -> None:
@@ -143,6 +158,20 @@ class FakeImages:
                 input_tokens_details=details,
                 output_tokens_details=output_details,
             ),
+        )
+
+
+class FakeTranscriptions:
+    def __init__(self) -> None:
+        self.kwargs: dict[str, object] = {}
+
+    async def create(self, **kwargs: object) -> SimpleNamespace:
+        self.kwargs = kwargs
+        return SimpleNamespace(
+            words=[
+                SimpleNamespace(word="Agora", start=0.1, end=0.4),
+                SimpleNamespace(word="mudou.", start=0.45, end=0.92),
+            ]
         )
 
 
@@ -236,6 +265,23 @@ async def test_openai_audio_narration_rejects_changed_script() -> None:
 
 
 @pytest.mark.asyncio
+async def test_openai_voice_alignment_requests_word_timestamps() -> None:
+    transcriptions = FakeTranscriptions()
+    client = SimpleNamespace(audio=SimpleNamespace(transcriptions=transcriptions))
+
+    words = await provider(client).align_voiceover(
+        b"mp3",
+        "Agora mudou.",
+        idempotency_key="media:alignment",
+    )
+
+    assert [word.text for word in words] == ["Agora", "mudou."]
+    assert transcriptions.kwargs["model"] == "whisper-1"
+    assert transcriptions.kwargs["response_format"] == "verbose_json"
+    assert transcriptions.kwargs["timestamp_granularities"] == ["word"]
+
+
+@pytest.mark.asyncio
 async def test_openai_speech_endpoint_uses_pinned_tts_model_and_cedar() -> None:
     context = media_context()
     speech = FakeSpeech()
@@ -315,12 +361,28 @@ class FakeProvider:
         self.called = True
         self.visual_calls += 1
         content = render_fallback_visual(plan)
+        image = Image.open(io.BytesIO(content)).convert("RGB")
+        draw = ImageDraw.Draw(image)
+        x = 40 + (plan.position * 53) % 760
+        draw.rectangle((x, 520, x + 160, 920), fill=(245, 245, 235))
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
         return GeneratedSceneVisual(
             plan=plan,
-            content=content,
+            content=buffer.getvalue(),
             model="gpt-image-2",
             revised_prompt="revised",
             usage=ImageUsage(text_input_tokens=10, image_output_tokens=300),
+        )
+
+    async def align_voiceover(
+        self, audio: bytes, script: str, *, idempotency_key: str
+    ) -> tuple[TimedWord, ...]:
+        tokens = script.split()
+        step = 58 / len(tokens)
+        return tuple(
+            TimedWord(token, index * step, (index + 0.82) * step)
+            for index, token in enumerate(tokens)
         )
 
     async def inspect_visuals(self, visuals, *, idempotency_key: str):
@@ -358,7 +420,7 @@ class FakeStorage:
 
 
 class FakeRenderer:
-    def __init__(self, *, source_duration: float = 70.0) -> None:
+    def __init__(self, *, source_duration: float = 58.0) -> None:
         self.adjusted_tempo: float | None = None
         self.scene_count = 0
         self.source_duration = source_duration
@@ -387,7 +449,7 @@ class FakeRenderer:
 
     async def probe_render(self, video_path: Path) -> RenderProbe:
         return RenderProbe(
-            duration_seconds=70,
+            duration_seconds=58,
             width=1080,
             height=1920,
             video_codec="h264",
@@ -424,8 +486,8 @@ def build_service(
         inspection_input_cost_usd_per_million=Decimal("1"),
         inspection_output_cost_usd_per_million=Decimal("6"),
         usd_to_brl=Decimal("5.10"),
-        tts_speed=1.08,
-        similarity_distance=0,
+        tts_speed=1.16,
+        similarity_distance=-1,
     )
     return service, repository, provider_instance, storage, renderer
 
@@ -438,24 +500,24 @@ async def test_media_service_renders_multiscene_package_with_thumbnail() -> None
     result = await service.render(media_command(context))
 
     assert result.video_asset_id == context.video_asset_id
-    assert renderer.scene_count == 8
-    assert renderer.adjusted_tempo == 1.08
-    assert len(repository.persisted_assets) == 12
-    assert len(storage.uploads) == 12
+    assert renderer.scene_count == 14
+    assert renderer.adjusted_tempo == 1.16
+    assert len(repository.persisted_assets) == 18
+    assert len(storage.uploads) == 18
     assert {asset.media_type for asset in repository.persisted_assets} == set(MediaType)
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
-    assert len(images) == 8
+    assert len(images) == 14
     assert len({asset.generation_data["template"] for asset in images}) >= 6
     video = next(
         asset for asset in repository.persisted_assets if asset.media_type == MediaType.VIDEO
     )
-    assert video.duration_seconds == 70
+    assert video.duration_seconds == 58
     assert video.generation_data["soundtrack"] == "procedural-synthesis-orbita-v1"
     assert repository.costs.total_brl > 0
 
 
 @pytest.mark.asyncio
-async def test_media_service_degrades_to_local_scenes_when_image_provider_fails() -> None:
+async def test_media_service_rejects_package_dominated_by_visual_fallbacks() -> None:
     class FailingImageProvider(FakeProvider):
         async def generate_visual(self, context, plan, *, idempotency_key: str):
             raise ConnectionError("image provider unavailable")
@@ -469,13 +531,11 @@ async def test_media_service_degrades_to_local_scenes_when_image_provider_fails(
         provider_instance=FailingImageProvider(),
     )
 
-    result = await service.render(media_command(context))
+    with pytest.raises(MediaQualityError, match="fallbacks exceed the limit"):
+        await service.render(media_command(context))
 
-    assert result.video_asset_id == context.video_asset_id
-    assert renderer.scene_count == 8
-    images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
-    assert len(images) == 8
-    assert all(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images)
+    assert renderer.scene_count == 0
+    assert repository.persisted_assets == ()
 
 
 @pytest.mark.asyncio
