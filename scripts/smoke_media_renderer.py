@@ -90,7 +90,7 @@ async def render(output_directory: Path) -> None:
     await renderer.render_scenes(
         scene_paths=tuple(scene_paths),
         scene_plans=plans,
-        scene_durations=(1.0,) * len(plans),
+        scene_durations=(duration / len(plans),) * len(plans),
         audio_path=audio_path,
         subtitle_path=subtitle_path,
         output_path=video_path,

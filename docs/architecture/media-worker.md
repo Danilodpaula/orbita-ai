@@ -8,18 +8,24 @@ generate bounded assets.
 
 1. The pipeline coordinator consumes `script.ready` and records its `processed_messages` marker.
    Automatic paid rendering is disabled by default. An operator queues `media.render.requested`
-   through `POST /commands/media-render` with explicit approval, a per-video ceiling and at most
-   one newly generated image.
+   through `POST /commands/media-render` with explicit spending and semantic-storyboard approval,
+   a per-video ceiling and at most one newly generated image.
 2. The media worker validates approval, acquires a PostgreSQL processing lease, verifies object
    storage and atomically reserves budget before making any paid call. The default ceilings are
    US$ 0.50 per video and US$ 2.00 in rolling 24-hour reservations.
-3. The approved script is expanded into 14–18 scene plans. Template selection is deterministic
-   and uses the opener, context, list, comparison, data, timeline, map and conclusion families.
+3. The research artifact retains 14–18 short narration beats, but the media planner compacts them
+   into eight stronger editorial scenes. Every scene stores its exact narration span, a concrete
+   factual visual brief, anchors such as entities and values, and a semantic cache key. A local
+   storyboard can therefore be reviewed before provider spending. Template selection is
+   deterministic and uses the opener, context, list, comparison, data, timeline, map and
+   conclusion families.
 4. Each plan is resolved from the reusable visual catalog. At most one missing hero image is
    generated; remaining gaps use deterministic local editorial cards at zero provider cost.
 5. Local image validation checks decoding, minimum dimensions, aspect ratio and caption-zone
    contrast. A single batched model inspection then checks unwanted text, gibberish, logos,
-   watermarks, recognizable people, protected characters and content safety.
+   watermarks, recognizable people, protected characters, content safety and semantic relevance
+   against the narration and factual brief. A visually polished image below 80 relevance or not
+   recognizably connected to the narration is rejected.
 6. Rejected, duplicate, malformed or unavailable generated images are replaced locally and are
    never regenerated automatically, so a quality retry cannot exceed the approved image count.
 7. A Portuguese voiceover is generated before paid visual calls so an audio failure cannot
@@ -88,9 +94,10 @@ automatically evicted from reuse queries. See
 
 A successful production smoke requires:
 
-- 14–18 ready scene assets plus voice, exact-script word-aligned subtitle, thumbnail and video
+- eight ready scene assets plus voice, exact-script word-aligned subtitle, thumbnail and video
   checksums;
-- origin, license, prompt hash, perceptual hash, theme and inspection evidence per image;
+- origin, license, prompt hash, semantic key, factual brief, perceptual hash, theme and inspection
+  evidence per image;
 - a decodable 1080x1920 H.264/AAC video between the command duration bounds;
 - a thumbnail, changing scenes, captions and an audible but subordinate music bed;
 - `media.ready` through the transactional outbox and no pending Redis delivery;

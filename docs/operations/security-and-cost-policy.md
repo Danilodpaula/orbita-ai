@@ -19,7 +19,8 @@ This policy applies to the ORBITA AI MVP and the Sinal Futuro operation.
 - Consumption alert: **R$ 60**, with a second operational alert at 80% of the provider limit.
 - Auto-reload stays disabled during MVP validation unless explicitly approved by the owner.
 - Automatic media rendering is disabled by default. Paid media requires an explicit approved
-  command, object-storage readiness, an acquired PostgreSQL lease and a budget reservation.
+  command, an approved semantic storyboard, object-storage readiness, an acquired PostgreSQL
+  lease and a budget reservation.
 - Media ceilings default to US$ 0.50 per video, US$ 2.00 per rolling 24 hours and one newly
   generated image. Lower command ceilings always win over runtime configuration.
 - Retries after a provider success must reuse stable idempotency keys and must be investigated when

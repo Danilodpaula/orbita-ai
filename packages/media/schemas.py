@@ -40,6 +40,9 @@ class ScenePlan:
     evidence_urls: tuple[str, ...]
     on_screen_text: str
     duration_seconds: int
+    visual_brief: str
+    factual_anchors: tuple[str, ...]
+    semantic_key: str
     prompt: str
     prompt_hash: str
     style_profile: str
@@ -92,6 +95,8 @@ class SceneInspection(BaseModel):
     position: int = Field(ge=1, le=18)
     approved: bool
     quality_score: float = Field(ge=0, le=100)
+    semantic_relevance_score: float = Field(ge=0, le=100)
+    matches_narration: bool
     contains_text_or_gibberish: bool
     contains_watermark_or_logo: bool
     contains_real_person_or_protected_character: bool

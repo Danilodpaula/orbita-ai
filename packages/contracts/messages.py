@@ -68,6 +68,7 @@ class MediaRenderRequested(ContractModel):
     minimum_duration_seconds: int = 50
     maximum_duration_seconds: int = 65
     paid_media_approved: bool = False
+    storyboard_approved: bool = False
     maximum_provider_cost_usd: Decimal = Field(
         default=Decimal("0.50"),
         ge=Decimal("0.01"),

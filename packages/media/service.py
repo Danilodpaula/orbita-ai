@@ -42,6 +42,7 @@ from packages.media.visual_identity import THEME, plan_scenes
 
 ONE_MILLION = Decimal(1_000_000)
 MIN_VISUAL_QUALITY_SCORE = 85
+MIN_VISUAL_RELEVANCE_SCORE = 80
 
 
 class MediaQualityError(RuntimeError):
@@ -185,6 +186,8 @@ class MediaService:
                     position=plan.position,
                     approved=True,
                     quality_score=88,
+                    semantic_relevance_score=90,
+                    matches_narration=True,
                     contains_text_or_gibberish=False,
                     contains_watermark_or_logo=False,
                     contains_real_person_or_protected_character=False,
@@ -213,6 +216,8 @@ class MediaService:
                             position=plan.position,
                             approved=True,
                             quality_score=100,
+                            semantic_relevance_score=100,
+                            matches_narration=True,
                             contains_text_or_gibberish=False,
                             contains_watermark_or_logo=False,
                             contains_real_person_or_protected_character=False,
@@ -291,6 +296,8 @@ class MediaService:
                         position=visual.plan.position,
                         approved=False,
                         quality_score=0,
+                        semantic_relevance_score=0,
+                        matches_narration=False,
                         contains_text_or_gibberish=False,
                         contains_watermark_or_logo=False,
                         contains_real_person_or_protected_character=False,
@@ -323,7 +330,11 @@ class MediaService:
                 )
             )
             quality_rejected = inspection.quality_score < MIN_VISUAL_QUALITY_SCORE
-            if not inspection.approved or quality_rejected or too_similar:
+            relevance_rejected = (
+                not inspection.matches_narration
+                or inspection.semantic_relevance_score < MIN_VISUAL_RELEVANCE_SCORE
+            )
+            if not inspection.approved or quality_rejected or relevance_rejected or too_similar:
                 if not visual.cache_hit and visual.model != "orbita-fallback-v1":
                     retryable_positions.add(visual.plan.position)
                 fallback = render_fallback_visual(visual.plan)
@@ -345,6 +356,8 @@ class MediaService:
                         position=visual.plan.position,
                         approved=True,
                         quality_score=88,
+                        semantic_relevance_score=90,
+                        matches_narration=True,
                         contains_text_or_gibberish=False,
                         contains_watermark_or_logo=False,
                         contains_real_person_or_protected_character=False,
@@ -467,6 +480,8 @@ class MediaService:
     ) -> MediaPersistenceResult:
         if not command.payload.paid_media_approved:
             raise MediaApprovalRequired("paid media rendering requires explicit operator approval")
+        if not command.payload.storyboard_approved:
+            raise MediaApprovalRequired("media rendering requires an approved semantic storyboard")
         generated_image_limit = min(
             command.payload.maximum_generated_images,
             self._maximum_generated_images,
@@ -666,6 +681,9 @@ class MediaService:
                             "style_profile": visual.plan.style_profile,
                             "scene_position": visual.plan.position,
                             "prompt_hash": visual.plan.prompt_hash,
+                            "semantic_key": visual.plan.semantic_key,
+                            "visual_brief": visual.plan.visual_brief,
+                            "factual_anchors": list(visual.plan.factual_anchors),
                             "perceptual_hash": visual.perceptual_hash,
                             "revised_prompt": visual.revised_prompt,
                             "inspection": (

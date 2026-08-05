@@ -38,7 +38,12 @@ qualidade estética genérica ou obviamente sintética: 3D plástico, robô huma
 brilhante, holograma, circuito neon, elementos sem coerência, excesso de detalhe, anatomia ou
 perspectiva defeituosa, textura borrada e composição sem ponto focal. Para aprovar, exija acabamento
 editorial, textura convincente, paleta controlada, leitura imediata e qualidade mínima 85. Avalie
-apenas o que está visível; não infira intenção. Retorne exatamente uma avaliação por posição."""
+apenas o que está visível; não infira intenção. Além da qualidade, compare a imagem com o trecho
+narrado, o brief visual e as âncoras factuais enviados antes dela. A imagem deve representar o
+assunto, a ação ou o dado central de forma reconhecível. Beleza sem relação com a narração deve
+receber relevância semântica baixa e ser reprovada. Exija relevância mínima 80 e marque
+matches_narration=false quando um espectador não conseguir associar a imagem ao que está sendo
+dito. Retorne exatamente uma avaliação por posição."""
 
 
 def _spoken_words(value: str) -> list[str]:
@@ -265,7 +270,14 @@ class OpenAIMediaProvider:
                 [
                     {
                         "type": "input_text",
-                        "text": f"Cena {visual.plan.position}; avalie a imagem seguinte.",
+                        "text": (
+                            f"Cena {visual.plan.position}.\n"
+                            f"Trecho narrado: {visual.plan.narration}\n"
+                            f"Brief visual: {visual.plan.visual_brief}\n"
+                            "Âncoras factuais: "
+                            + (", ".join(visual.plan.factual_anchors) or "nenhuma")
+                            + "\nAvalie a imagem seguinte."
+                        ),
                     },
                     {
                         "type": "input_image",

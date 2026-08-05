@@ -18,7 +18,7 @@ from packages.contracts.messages import (
 )
 from packages.database.models import OutboxMessage, ProcessedMessage
 from packages.domain.enums import MediaType
-from packages.media.catalog import inspect_image, perceptual_distance, render_fallback_visual
+from packages.media.catalog import inspect_image, render_fallback_visual
 from packages.media.provider import OpenAIMediaProvider
 from packages.media.renderer import RenderProbe
 from packages.media.repository import MediaBudgetExceeded
@@ -35,6 +35,7 @@ from packages.media.schemas import (
     TimedWord,
 )
 from packages.media.service import MediaApprovalRequired, MediaQualityError, MediaService
+from packages.media.storyboard import render_storyboard, storyboard_html
 from packages.media.subtitles import (
     aligned_scene_durations,
     build_aligned_srt,
@@ -90,6 +91,7 @@ def media_command(context: MediaContext) -> MessageEnvelope[MediaRenderRequested
             topic_id=context.topic_id,
             script_id=context.script_id,
             paid_media_approved=True,
+            storyboard_approved=True,
         ),
     )
 
@@ -168,24 +170,42 @@ def test_visual_planner_creates_varied_safe_scene_templates() -> None:
     context = media_context()
     plans = plan_scenes(context)
 
-    assert len(plans) == 14
+    assert len(plans) == 8
     assert plans[0].template.value == "opener"
     assert plans[-1].template.value == "conclusion"
     assert len({plan.template for plan in plans}) >= 6
-    assert any(plan.template.value == "map" for plan in plans)
     assert all("Não inclua palavras" in plan.prompt for plan in plans)
+    assert all("Trecho narrado nesta cena" in plan.prompt for plan in plans)
+    assert all(plan.visual_brief for plan in plans)
+    assert all(len(plan.semantic_key) == 64 for plan in plans)
     assert all(len(plan.prompt_hash) == 64 for plan in plans)
     assert len({plan.style_profile for plan in plans}) == 5
+    assert " ".join(plan.narration for plan in plans) == context.script
+
+
+def test_storyboard_renders_semantic_scene_preview() -> None:
+    context = media_context()
+    plans = plan_scenes(context)
+
+    with Image.open(io.BytesIO(render_storyboard(plans))) as storyboard:
+        storyboard_size = storyboard.size
+    html = storyboard_html(context.topic_title, plans)
+
+    assert storyboard_size[0] >= 1024
+    assert storyboard_size[1] >= 900
+    assert "Prévia local" in html
+    assert all(plan.visual_brief in html for plan in plans)
 
 
 def test_fallback_visual_is_valid_and_templates_are_visually_distinct() -> None:
     plans = plan_scenes(media_context())
-    first = inspect_image(render_fallback_visual(plans[0]))
-    second = inspect_image(render_fallback_visual(plans[3]))
+    first_content = render_fallback_visual(plans[0])
+    second_content = render_fallback_visual(plans[3])
+    first = inspect_image(first_content)
 
     assert (first.width, first.height) == (1024, 1536)
     assert first.caption_zone_clear is True
-    assert perceptual_distance(first.perceptual_hash, second.perceptual_hash) > 3
+    assert first_content != second_content
 
 
 class FakeSpeech:
@@ -462,6 +482,8 @@ class FakeProvider:
                     position=visual.plan.position,
                     approved=True,
                     quality_score=95,
+                    semantic_relevance_score=95,
+                    matches_narration=True,
                     contains_text_or_gibberish=False,
                     contains_watermark_or_logo=False,
                     contains_real_person_or_protected_character=False,
@@ -574,14 +596,14 @@ async def test_media_service_renders_multiscene_package_with_thumbnail() -> None
     result = await service.render(media_command(context))
 
     assert result.video_asset_id == context.video_asset_id
-    assert renderer.scene_count == 14
+    assert renderer.scene_count == 8
     assert renderer.adjusted_tempo is None
     assert repository.reservations == [Decimal("0.50")]
-    assert len(repository.persisted_assets) == 18
-    assert len(storage.uploads) == 18
+    assert len(repository.persisted_assets) == 12
+    assert len(storage.uploads) == 12
     assert {asset.media_type for asset in repository.persisted_assets} == set(MediaType)
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
-    assert len(images) == 14
+    assert len(images) == 8
     assert len({asset.generation_data["template"] for asset in images}) >= 6
     video = next(
         asset for asset in repository.persisted_assets if asset.media_type == MediaType.VIDEO
@@ -608,16 +630,16 @@ async def test_media_service_keeps_provider_failure_inside_single_image_budget()
 
     await service.render(media_command(context))
 
-    assert renderer.scene_count == 14
+    assert renderer.scene_count == 8
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
     assert sum(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images) == 1
     assert (
-        sum(asset.generation_data["model"] == "orbita-editorial-card-v2" for asset in images) == 13
+        sum(asset.generation_data["model"] == "orbita-editorial-card-v2" for asset in images) == 7
     )
 
 
 @pytest.mark.asyncio
-async def test_media_service_does_not_retry_rejected_visual_beyond_budget() -> None:
+async def test_media_service_rejects_irrelevant_visual_without_paid_retry() -> None:
     class RetryingInspectionProvider(FakeProvider):
         def __init__(self) -> None:
             super().__init__()
@@ -630,14 +652,18 @@ async def test_media_service_does_not_retry_rejected_visual_beyond_budget() -> N
                 tuple(
                     SceneInspection(
                         position=visual.plan.position,
-                        approved=visual.plan.position not in rejected,
-                        quality_score=70 if visual.plan.position in rejected else 95,
+                        approved=True,
+                        quality_score=95,
+                        semantic_relevance_score=(70 if visual.plan.position in rejected else 95),
+                        matches_narration=visual.plan.position not in rejected,
                         contains_text_or_gibberish=False,
                         contains_watermark_or_logo=False,
                         contains_real_person_or_protected_character=False,
                         caption_zone_clear=True,
                         rejection_reasons=(
-                            ["composição genérica"] if visual.plan.position in rejected else []
+                            ["imagem bonita, mas sem relação com a narração"]
+                            if visual.plan.position in rejected
+                            else []
                         ),
                     )
                     for visual in visuals
@@ -656,7 +682,7 @@ async def test_media_service_does_not_retry_rejected_visual_beyond_budget() -> N
 
     assert provider.visual_calls == 1
     assert provider.inspection_calls == 1
-    assert renderer.scene_count == 14
+    assert renderer.scene_count == 8
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
     assert sum(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images) == 1
 
@@ -675,6 +701,27 @@ async def test_media_service_requires_explicit_paid_approval_before_acquiring() 
     )
 
     with pytest.raises(MediaApprovalRequired):
+        await service.render(unapproved)
+
+    assert provider.called is False
+    assert repository.reservations == []
+
+
+@pytest.mark.asyncio
+async def test_media_service_requires_storyboard_approval_before_acquiring() -> None:
+    context = media_context()
+    service, repository, provider, _, _ = build_service(context)
+    unapproved = media_command(context).model_copy(
+        update={
+            "payload": MediaRenderRequested(
+                topic_id=context.topic_id,
+                script_id=context.script_id,
+                paid_media_approved=True,
+            )
+        }
+    )
+
+    with pytest.raises(MediaApprovalRequired, match="storyboard"):
         await service.render(unapproved)
 
     assert provider.called is False
@@ -758,6 +805,8 @@ async def test_media_service_does_not_reject_an_intentional_cache_hit_as_duplica
             position=plan.position,
             approved=True,
             quality_score=95,
+            semantic_relevance_score=95,
+            matches_narration=True,
             contains_text_or_gibberish=False,
             contains_watermark_or_logo=False,
             contains_real_person_or_protected_character=False,

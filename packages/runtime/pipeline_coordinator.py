@@ -115,6 +115,7 @@ class PipelineCoordinator:
                     topic_id=event.payload.topic_id,
                     script_id=event.payload.script_id,
                     paid_media_approved=True,
+                    storyboard_approved=True,
                 ),
             )
             session.add(

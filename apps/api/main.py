@@ -312,6 +312,11 @@ async def create_media_render(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Paid media rendering requires explicit approval.",
         )
+    if not request.storyboard_approved:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Media rendering requires an approved semantic storyboard.",
+        )
     correlation_id = uuid.uuid4()
     command = MessageEnvelope[MediaRenderRequested](
         message_type=MessageType.MEDIA_RENDER_REQUESTED,

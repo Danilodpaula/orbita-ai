@@ -39,6 +39,7 @@ def test_media_contract_defaults_to_unapproved_and_caps_spending() -> None:
     request = MediaRenderRequested(topic_id=uuid.uuid4(), script_id=uuid.uuid4())
 
     assert request.paid_media_approved is False
+    assert request.storyboard_approved is False
     assert request.maximum_provider_cost_usd == Decimal("0.50")
     assert request.maximum_generated_images == 1
 

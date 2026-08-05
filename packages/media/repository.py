@@ -415,6 +415,9 @@ class MediaRepository:
                             "template": visual.plan.template.value,
                             "style_profile": visual.plan.style_profile,
                             "prompt_hash": visual.plan.prompt_hash,
+                            "semantic_key": visual.plan.semantic_key,
+                            "visual_brief": visual.plan.visual_brief,
+                            "factual_anchors": list(visual.plan.factual_anchors),
                             "source_asset_id": (
                                 str(visual.source_asset_id) if visual.source_asset_id else None
                             ),

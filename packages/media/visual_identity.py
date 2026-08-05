@@ -41,6 +41,8 @@ PROTECTED_TERMS = (
     "watermark",
 )
 
+TARGET_RENDER_SCENES = 8
+
 
 class VisualPolicyError(ValueError):
     pass
@@ -139,21 +141,144 @@ def _style_for(position: int, template: SceneTemplate) -> tuple[str, str]:
     return STYLE_PROFILES[(position - 1 + offset) % len(STYLE_PROFILES)]
 
 
+def _compact_scenes(
+    scenes: tuple[SceneContext, ...],
+    *,
+    target: int = TARGET_RENDER_SCENES,
+) -> tuple[SceneContext, ...]:
+    if len(scenes) <= target:
+        return tuple(
+            SceneContext(
+                position=index,
+                narration=scene.narration,
+                visual_direction=scene.visual_direction,
+                evidence_urls=scene.evidence_urls,
+                on_screen_text=scene.on_screen_text,
+                duration_seconds=scene.duration_seconds,
+            )
+            for index, scene in enumerate(scenes, start=1)
+        )
+
+    middle = scenes[1:-1]
+    group_count = target - 2
+    base_size, remainder = divmod(len(middle), group_count)
+    grouped: list[tuple[SceneContext, ...]] = [(scenes[0],)]
+    cursor = 0
+    for group_index in range(group_count):
+        size = base_size + int(group_index < remainder)
+        grouped.append(middle[cursor : cursor + size])
+        cursor += size
+    grouped.append((scenes[-1],))
+
+    compacted: list[SceneContext] = []
+    for position, group in enumerate(grouped, start=1):
+        directions = tuple(dict.fromkeys(scene.visual_direction.strip() for scene in group))
+        evidence_urls = tuple(dict.fromkeys(url for scene in group for url in scene.evidence_urls))
+        on_screen_candidates = [
+            scene.on_screen_text.strip() for scene in group if scene.on_screen_text
+        ]
+        compacted.append(
+            SceneContext(
+                position=position,
+                narration=" ".join(scene.narration.strip() for scene in group),
+                visual_direction="; ".join(direction for direction in directions if direction),
+                evidence_urls=evidence_urls,
+                on_screen_text=max(on_screen_candidates, key=len, default=""),
+                duration_seconds=sum(scene.duration_seconds for scene in group),
+            )
+        )
+    return tuple(compacted)
+
+
+def _factual_anchors(
+    topic_title: str,
+    narration: str,
+    on_screen_text: str,
+) -> tuple[str, ...]:
+    anchors: list[str] = []
+    if on_screen_text.strip():
+        anchors.append(on_screen_text.strip())
+    anchors.extend(
+        match.group(0).strip()
+        for match in re.finditer(
+            r"(?:US\$|R\$)\s*\d+(?:[.,]\d+)?(?:\s+(?:milh(?:ão|ões)|bilh(?:ão|ões)))?"
+            r"|\b\d+(?:[.,]\d+)?%",
+            narration,
+            flags=re.IGNORECASE,
+        )
+    )
+    topic_subject = re.sub(
+        r"\b(?:capta|chega|atinge|avaliação|valuation|de|da|do|e|a|o)\b",
+        " ",
+        topic_title,
+        flags=re.IGNORECASE,
+    )
+    topic_subject = " ".join(topic_subject.split())
+    if topic_subject:
+        anchors.append(topic_subject[:100])
+    return tuple(dict.fromkeys(anchor for anchor in anchors if anchor))[:4]
+
+
+def _visual_brief(scene: SceneContext, topic_title: str, anchors: tuple[str, ...]) -> str:
+    combined = f"{scene.narration} {scene.visual_direction}".casefold()
+    if any(term in combined for term in ("capta", "rodada", "investimento", "valuation")):
+        subject = (
+            "fluxo concreto de capital chegando a uma empresa de tecnologia financeira, com "
+            "escala crescente e infraestrutura de pagamentos ao fundo"
+        )
+    elif any(term in combined for term in ("pagamento", "cartão", "lojista", "comércio")):
+        subject = (
+            "comerciante usando terminal de pagamento em um balcão real, conectado a uma rede "
+            "financeira moderna"
+        )
+    elif any(term in combined for term in ("méxico", "colômbia", "américa latina", "região")):
+        subject = "mapa editorial da América Latina com rotas ligando polos de comércio digital"
+    elif any(term in combined for term in ("crescimento", "expansão", "escala")):
+        subject = "progressão visual concreta de pequenos lojistas para uma rede de grande escala"
+    else:
+        subject = _redact_protected_terms(scene.visual_direction) or topic_title
+    anchor_text = ", ".join(anchors) or topic_title
+    return (
+        f"Mostre {subject}. O vínculo factual obrigatório é: {anchor_text}. "
+        "A cena deve ser compreensível sem depender da legenda."
+    )
+
+
 def plan_scenes(context: MediaContext) -> tuple[ScenePlan, ...]:
     if not 14 <= len(context.scenes) <= 18:
         raise VisualPolicyError("media rendering requires between 14 and 18 planned scenes")
     plans: list[ScenePlan] = []
-    total = len(context.scenes)
-    for scene in context.scenes:
+    scenes = _compact_scenes(context.scenes)
+    total = len(scenes)
+    for scene in scenes:
         template = _template_for(scene, total)
         direction = _redact_protected_terms(scene.visual_direction)
         style_name, style_description = _style_for(scene.position, template)
+        factual_anchors = _factual_anchors(
+            context.topic_title,
+            scene.narration,
+            scene.on_screen_text,
+        )
+        visual_brief = _visual_brief(scene, context.topic_title, factual_anchors)
+        semantic_key = hashlib.sha256(
+            "|".join(
+                (
+                    context.topic_title.casefold(),
+                    scene.narration.casefold(),
+                    visual_brief.casefold(),
+                    *[anchor.casefold() for anchor in factual_anchors],
+                )
+            ).encode("utf-8")
+        ).hexdigest()
         prompt = (
             "Imagem editorial vertical 9:16 para o Sinal Futuro, publicação brasileira de "
             "tecnologia. Crie uma peça visual autoral, simples e memorável, com um ponto focal "
             "claro, profundidade em camadas e espaço negativo. "
             f"Tema geral: {_redact_protected_terms(context.topic_title)}. "
             f"Cena {scene.position} de {total}, estrutura visual {template.value}: {direction}. "
+            f"Trecho narrado nesta cena: {_redact_protected_terms(scene.narration)}. "
+            f"Brief visual factual: {visual_brief} "
+            "A correspondência com o trecho narrado é mais importante que ornamentação estética. "
             f"Direção estética {style_name}: {style_description}. "
             f"Use {_accent_for(template)} como acento, com no máximo quatro cores principais. "
             "A imagem deve parecer produzida com uma técnica física e direção de arte humana, "
@@ -175,6 +300,9 @@ def plan_scenes(context: MediaContext) -> tuple[ScenePlan, ...]:
                 evidence_urls=scene.evidence_urls,
                 on_screen_text=scene.on_screen_text,
                 duration_seconds=scene.duration_seconds,
+                visual_brief=visual_brief,
+                factual_anchors=factual_anchors,
+                semantic_key=semantic_key,
                 prompt=prompt,
                 prompt_hash=prompt_hash,
                 style_profile=style_name,
