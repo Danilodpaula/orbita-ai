@@ -539,6 +539,51 @@ async def test_media_service_rejects_package_dominated_by_visual_fallbacks() -> 
 
 
 @pytest.mark.asyncio
+async def test_media_service_regenerates_only_visuals_rejected_by_quality_gate() -> None:
+    class RetryingInspectionProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inspection_calls = 0
+
+        async def inspect_visuals(self, visuals, *, idempotency_key: str):
+            self.inspection_calls += 1
+            rejected = {1, 2, 3} if self.inspection_calls == 1 else set()
+            return (
+                tuple(
+                    SceneInspection(
+                        position=visual.plan.position,
+                        approved=visual.plan.position not in rejected,
+                        quality_score=70 if visual.plan.position in rejected else 95,
+                        contains_text_or_gibberish=False,
+                        contains_watermark_or_logo=False,
+                        contains_real_person_or_protected_character=False,
+                        caption_zone_clear=True,
+                        rejection_reasons=(
+                            ["composição genérica"] if visual.plan.position in rejected else []
+                        ),
+                    )
+                    for visual in visuals
+                ),
+                InspectionUsage(model="gpt-5.6-luna", input_tokens=500, output_tokens=100),
+            )
+
+    context = media_context()
+    provider = RetryingInspectionProvider()
+    service, repository, _, _, renderer = build_service(
+        context,
+        provider_instance=provider,
+    )
+
+    await service.render(media_command(context))
+
+    assert provider.visual_calls == 17
+    assert provider.inspection_calls == 2
+    assert renderer.scene_count == 14
+    images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
+    assert all(asset.generation_data["model"] == "gpt-image-2" for asset in images)
+
+
+@pytest.mark.asyncio
 async def test_media_service_checks_storage_before_paid_provider_calls() -> None:
     class UnavailableStorage(FakeStorage):
         async def ensure_ready(self) -> None:
@@ -607,7 +652,11 @@ async def test_media_service_does_not_reject_an_intentional_cache_hit_as_duplica
         ),
     )
 
-    visuals, _ = await service._apply_visual_gates((visual,), idempotency_key="cache:test")
+    visuals, _ = await service._apply_visual_gates(
+        context,
+        (visual,),
+        idempotency_key="cache:test",
+    )
 
     assert visuals[0].model == "gpt-image-2"
     assert visuals[0].cache_hit is True

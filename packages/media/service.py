@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import tempfile
 from dataclasses import replace
@@ -219,14 +220,18 @@ class MediaService:
 
     async def _apply_visual_gates(
         self,
+        context: MediaContext,
         visuals: tuple[GeneratedSceneVisual, ...],
         *,
         idempotency_key: str,
+        allow_retry: bool = True,
     ) -> tuple[tuple[GeneratedSceneVisual, ...], InspectionUsage]:
         generated = tuple(
             visual
             for visual in visuals
-            if not visual.cache_hit and visual.model != "orbita-fallback-v1"
+            if not visual.cache_hit
+            and visual.model != "orbita-fallback-v1"
+            and visual.inspection is None
         )
         inspections_by_position: dict[int, SceneInspection] = {}
         inspection_usage = InspectionUsage()
@@ -259,6 +264,7 @@ class MediaService:
         recent_hashes = list(await self._repository.recent_visual_fingerprints())
         accepted_hashes: list[str] = []
         gated: list[GeneratedSceneVisual] = []
+        retryable_positions: set[int] = set()
         for visual in visuals:
             inspection = visual.inspection or inspections_by_position.get(visual.plan.position)
             if inspection is None:
@@ -269,6 +275,8 @@ class MediaService:
             )
             quality_rejected = inspection.quality_score < MIN_VISUAL_QUALITY_SCORE
             if not inspection.approved or quality_rejected or too_similar:
+                if not visual.cache_hit and visual.model != "orbita-fallback-v1":
+                    retryable_positions.add(visual.plan.position)
                 fallback = render_fallback_visual(visual.plan)
                 local = inspect_image(fallback)
                 reasons = list(inspection.rejection_reasons)
@@ -303,6 +311,89 @@ class MediaService:
             gated.append(visual)
         fallback_count = sum(visual.model == "orbita-fallback-v1" for visual in gated)
         maximum_fallbacks = max(1, len(gated) // 7)
+        if fallback_count > maximum_fallbacks and retryable_positions and allow_retry:
+            original_by_position = {visual.plan.position: visual for visual in visuals}
+            semaphore = asyncio.Semaphore(self._image_concurrency)
+
+            async def regenerate(position: int) -> GeneratedSceneVisual | None:
+                original = original_by_position[position]
+                inspection = inspections_by_position.get(position) or original.inspection
+                reasons = "; ".join(inspection.rejection_reasons) if inspection else ""
+                retry_prompt = (
+                    original.plan.prompt
+                    + " Segunda tentativa editorial: corrija especificamente os problemas "
+                    + (reasons or "de acabamento, legibilidade e composição")
+                    + ". Simplifique a cena, preserve um único ponto focal, textura física "
+                    "convincente e a faixa inferior central livre."
+                )
+                retry_plan = replace(
+                    original.plan,
+                    prompt=retry_prompt,
+                    prompt_hash=hashlib.sha256(retry_prompt.encode("utf-8")).hexdigest(),
+                )
+                try:
+                    async with semaphore:
+                        retry = await self._provider.generate_visual(
+                            context,
+                            retry_plan,
+                            idempotency_key=f"{idempotency_key}:retry",
+                        )
+                    local = inspect_image(retry.content)
+                    return replace(
+                        retry,
+                        perceptual_hash=local.perceptual_hash,
+                        usage=original.usage + retry.usage,
+                    )
+                except Exception as exc:
+                    self._logger.warning(
+                        "media_scene_quality_retry_failed",
+                        extra={"scene_position": position, "error_type": type(exc).__name__},
+                    )
+                    return None
+
+            retries = tuple(
+                item
+                for item in await asyncio.gather(
+                    *(regenerate(position) for position in sorted(retryable_positions))
+                )
+                if item is not None
+            )
+            retry_usage = InspectionUsage()
+            if retries:
+                try:
+                    retry_inspections, retry_usage = await self._provider.inspect_visuals(
+                        retries,
+                        idempotency_key=f"{idempotency_key}:retry",
+                    )
+                    inspection_by_retry_position = {
+                        item.position: item for item in retry_inspections
+                    }
+                    replacements = {
+                        retry.plan.position: replace(
+                            retry,
+                            inspection=inspection_by_retry_position[retry.plan.position],
+                        )
+                        for retry in retries
+                    }
+                    merged = tuple(
+                        replacements.get(visual.plan.position, visual) for visual in gated
+                    )
+                    final, _ = await self._apply_visual_gates(
+                        context,
+                        merged,
+                        idempotency_key=f"{idempotency_key}:final",
+                        allow_retry=False,
+                    )
+                    return final, InspectionUsage(
+                        model=retry_usage.model or inspection_usage.model,
+                        input_tokens=(inspection_usage.input_tokens + retry_usage.input_tokens),
+                        output_tokens=(inspection_usage.output_tokens + retry_usage.output_tokens),
+                    )
+                except Exception as exc:
+                    self._logger.warning(
+                        "media_visual_quality_retry_inspection_failed",
+                        extra={"error_type": type(exc).__name__},
+                    )
         if fallback_count > maximum_fallbacks:
             raise MediaQualityError(
                 f"visual quality gate rejected the package: {fallback_count} fallbacks exceed "
@@ -383,6 +474,7 @@ class MediaService:
                     idempotency_key=command.idempotency_key,
                 )
                 visuals, inspection_usage = await self._apply_visual_gates(
+                    context,
                     visuals,
                     idempotency_key=f"{command.idempotency_key}:inspection",
                 )

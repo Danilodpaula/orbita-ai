@@ -2,6 +2,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -11,9 +12,9 @@ from packages.contracts.messages import (
     MessageType,
     ResearchTopicRequested,
 )
-from packages.domain.enums import SourceType
+from packages.domain.enums import SourceType, TopicStatus
 from packages.research.provider import OpenAIResearchProvider
-from packages.research.repository import ResearchPersistenceResult
+from packages.research.repository import ResearchPersistenceResult, ResearchRepository
 from packages.research.schemas import (
     EditorialGate,
     FactualClaim,
@@ -225,6 +226,34 @@ class FakeRepository:
         )
 
 
+class FakeSession:
+    def __init__(self, topic) -> None:
+        self.topic = topic
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        return None
+
+    def begin(self):
+        return self
+
+    async def get(self, model, key):
+        return None
+
+    async def scalar(self, statement):
+        return self.topic
+
+
+class FakeSessionFactory:
+    def __init__(self, topic) -> None:
+        self.topic = topic
+
+    def __call__(self):
+        return FakeSession(self.topic)
+
+
 def pricing() -> ResearchPricing:
     return ResearchPricing(
         input_usd_per_million=Decimal("1"),
@@ -254,6 +283,27 @@ def test_pricing_includes_tokens_and_web_search_calls() -> None:
 
     assert cost_usd == Decimal("0.036000")
     assert cost_brl == Decimal("0.1836")
+
+
+@pytest.mark.asyncio
+async def test_new_command_can_research_a_scripted_topic() -> None:
+    topic = SimpleNamespace(
+        id=TOPIC_ID,
+        title="Nova tecnologia brasileira",
+        description="Uma descrição inicial.",
+        category="technology",
+        trend_score=Decimal("85"),
+        risk_score=Decimal("5"),
+        status=TopicStatus.SCRIPTED,
+        extra_data={},
+    )
+    repository = ResearchRepository(FakeSessionFactory(topic))  # type: ignore[arg-type]
+
+    context = await repository.acquire(command())
+
+    assert context is not None
+    assert context.id == TOPIC_ID
+    assert topic.status == TopicStatus.RESEARCHING
 
 
 def test_fractional_model_scores_are_normalized_to_percentages() -> None:
@@ -372,6 +422,30 @@ def test_research_artifact_rejects_undeclared_evidence_urls() -> None:
 
     with pytest.raises(ValidationError, match="declared source URLs"):
         ResearchArtifact.model_validate(artifact_data)
+
+
+def test_research_artifact_normalizes_equivalent_evidence_urls() -> None:
+    artifact_data = artifact().model_dump()
+    declared = artifact_data["sources"][0]["url"]
+    artifact_data["factual_claims"][0]["evidence_urls"] = [
+        declared.upper().replace("/DOCUMENTACAO", "/documentacao/") + "?utm_source=chatgpt#evidence"
+    ]
+
+    normalized = ResearchArtifact.model_validate(artifact_data)
+
+    assert normalized.factual_claims[0].evidence_urls == [declared]
+
+
+def test_research_artifact_canonicalizes_script_from_scene_narration() -> None:
+    artifact_data = artifact().model_dump()
+    artifact_data["scenes"][1]["narration"] = artifact_data["scenes"][1]["narration"].replace(
+        "fato concreto", "dado verificável"
+    )
+
+    normalized = ResearchArtifact.model_validate(artifact_data)
+
+    assert normalized.script == " ".join(scene.narration for scene in normalized.scenes)
+    assert "dado verificável" in normalized.script
 
 
 def test_publication_metadata_requires_unique_valid_hashtags() -> None:

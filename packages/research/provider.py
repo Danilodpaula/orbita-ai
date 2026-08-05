@@ -26,6 +26,11 @@ Regras:
 - divida o roteiro integralmente em 14 a 18 cenas sequenciais de 2 a 6 segundos; a primeira cena
   deve durar no máximo 3 segundos e cada corte deve introduzir informação ou emoção nova;
 - cada cena deve indicar visual, texto curto na tela e URLs que sustentam sua narração;
+- scenes.narration deve ser uma partição literal e sequencial de script: copie todas as palavras
+  do roteiro uma única vez, na mesma ordem e com a mesma pontuação, sem resumir ou parafrasear;
+- toda URL usada em factual_claims.evidence_urls ou scenes.evidence_urls deve ser copiada
+  literalmente de sources.url; não use nessas listas nenhuma URL que não esteja também no array
+  sources, nem altere protocolo, parâmetros, fragmentos ou barra final;
 - descreva visuais com um único foco, composição, material/textura e paleta. Prefira gravura,
   halftone, colagem, bordado, macrofotografia e paisagens conceituais; evite robô genérico,
   cérebro luminoso, holograma, circuito neon, interface flutuante e 3D plástico;

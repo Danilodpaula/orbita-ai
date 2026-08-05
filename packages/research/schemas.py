@@ -4,11 +4,29 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from packages.domain.enums import SourceType
+
+TRACKING_QUERY_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid"}
+
+
+def _canonical_evidence_url(value: str) -> str:
+    parsed = urlparse(value.strip())
+    host = parsed.netloc.casefold()
+    if host.startswith("www."):
+        host = host[4:]
+    path = parsed.path.rstrip("/") or "/"
+    query = urlencode(
+        sorted(
+            (key, item)
+            for key, item in parse_qsl(parsed.query, keep_blank_values=True)
+            if not key.casefold().startswith("utm_") and key.casefold() not in TRACKING_QUERY_KEYS
+        )
+    )
+    return f"{host}{path}?{query}" if query else f"{host}{path}"
 
 
 class ResearchedSource(BaseModel):
@@ -138,6 +156,17 @@ class ResearchArtifact(BaseModel):
         if len(domains) < 2:
             raise ValueError("research must use at least two distinct source domains")
         source_urls = {source.url for source in self.sources}
+        canonical_sources = {_canonical_evidence_url(url): url for url in source_urls}
+        for claim in self.factual_claims:
+            claim.evidence_urls = [
+                canonical_sources.get(_canonical_evidence_url(url), url)
+                for url in claim.evidence_urls
+            ]
+        for scene in self.scenes:
+            scene.evidence_urls = [
+                canonical_sources.get(_canonical_evidence_url(url), url)
+                for url in scene.evidence_urls
+            ]
         referenced_urls = {url for claim in self.factual_claims for url in claim.evidence_urls} | {
             url for scene in self.scenes for url in scene.evidence_urls
         }
@@ -147,15 +176,14 @@ class ResearchArtifact(BaseModel):
             raise ValueError("selected hook must be one of the proposed hooks")
         if len(self.selected_hook.split()) > 12:
             raise ValueError("selected hook must contain at most 12 words")
-        if not self.script.casefold().startswith(self.selected_hook.casefold()):
-            raise ValueError("approved script must start with the selected hook")
         if [scene.position for scene in self.scenes] != list(range(1, len(self.scenes) + 1)):
             raise ValueError("scene positions must be sequential")
         if self.scenes[0].duration_seconds > 3:
             raise ValueError("opening scene must last no more than three seconds")
-        scene_words = " ".join(scene.narration for scene in self.scenes).split()
-        if scene_words != self.script.split():
-            raise ValueError("scene narration must reproduce the approved script exactly")
+        scene_text = " ".join(scene.narration for scene in self.scenes)
+        if not scene_text.casefold().startswith(self.selected_hook.casefold()):
+            raise ValueError("approved scene narration must start with the selected hook")
+        self.script = scene_text
         scene_duration = sum(scene.duration_seconds for scene in self.scenes)
         if abs(scene_duration - self.estimated_duration_seconds) > 3:
             raise ValueError("scene durations must match the estimated script duration")

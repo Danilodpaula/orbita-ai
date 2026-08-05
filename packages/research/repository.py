@@ -63,10 +63,6 @@ class ResearchRepository:
             )
             if topic is None:
                 raise LookupError(f"topic {command.payload.topic_id} does not exist")
-            if topic.status == TopicStatus.SCRIPTED:
-                session.add(ProcessedMessage(message_id=command.message_id, consumer=CONSUMER_NAME))
-                return None
-
             now = datetime.now(UTC)
             lease_message_id = topic.extra_data.get("research_message_id")
             lease_started_raw = topic.extra_data.get("research_started_at")
