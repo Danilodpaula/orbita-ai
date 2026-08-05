@@ -1,0 +1,564 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import tempfile
+from dataclasses import replace
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+
+from packages.contracts.messages import MediaRenderRequested, MessageEnvelope
+from packages.domain.enums import MediaType
+from packages.media.catalog import (
+    cache_expiry,
+    exact_checksum,
+    inspect_image,
+    perceptual_distance,
+    render_fallback_visual,
+)
+from packages.media.provider import MediaProvider
+from packages.media.renderer import FFmpegRenderer
+from packages.media.repository import MediaRepository
+from packages.media.schemas import (
+    GeneratedMedia,
+    GeneratedSceneVisual,
+    InspectionUsage,
+    MediaContext,
+    MediaCosts,
+    MediaPersistenceResult,
+    SceneInspection,
+    ScenePlan,
+    StoredAsset,
+)
+from packages.media.storage import ObjectStorage
+from packages.media.subtitles import build_srt
+from packages.media.visual_identity import THEME, plan_scenes
+
+ONE_MILLION = Decimal(1_000_000)
+
+
+class MediaQualityError(RuntimeError):
+    pass
+
+
+class MediaService:
+    def __init__(
+        self,
+        provider: MediaProvider,
+        repository: MediaRepository,
+        storage: ObjectStorage,
+        renderer: FFmpegRenderer,
+        logger: logging.Logger | logging.LoggerAdapter[logging.Logger],
+        *,
+        tts_cost_usd_per_million_characters: Decimal,
+        tts_text_input_cost_usd_per_million: Decimal,
+        tts_audio_output_cost_usd_per_million: Decimal,
+        image_text_input_cost_usd_per_million: Decimal,
+        image_input_cost_usd_per_million: Decimal,
+        image_output_cost_usd_per_million: Decimal,
+        inspection_input_cost_usd_per_million: Decimal,
+        inspection_output_cost_usd_per_million: Decimal,
+        usd_to_brl: Decimal,
+        tts_speed: float = 1.0,
+        image_concurrency: int = 2,
+        cache_retention_days: int = 30,
+        similarity_distance: int = 3,
+    ) -> None:
+        self._provider = provider
+        self._repository = repository
+        self._storage = storage
+        self._renderer = renderer
+        self._logger = logger
+        self._tts_rate = tts_cost_usd_per_million_characters
+        self._tts_text_input_rate = tts_text_input_cost_usd_per_million
+        self._tts_audio_output_rate = tts_audio_output_cost_usd_per_million
+        self._image_text_input_rate = image_text_input_cost_usd_per_million
+        self._image_input_rate = image_input_cost_usd_per_million
+        self._image_output_rate = image_output_cost_usd_per_million
+        self._inspection_input_rate = inspection_input_cost_usd_per_million
+        self._inspection_output_rate = inspection_output_cost_usd_per_million
+        self._usd_to_brl = usd_to_brl
+        self._tts_speed = tts_speed
+        self._image_concurrency = max(1, image_concurrency)
+        self._cache_retention_days = max(1, cache_retention_days)
+        self._similarity_distance = max(0, similarity_distance)
+
+    def calculate_costs(self, script: str, generated: GeneratedMedia) -> MediaCosts:
+        speech = generated.voiceover.usage
+        if speech.audio_output_tokens:
+            tts_usd = (
+                Decimal(speech.text_input_tokens) * self._tts_text_input_rate
+                + Decimal(speech.audio_output_tokens) * self._tts_audio_output_rate
+            ) / ONE_MILLION
+        else:
+            tts_usd = Decimal(len(script)) * self._tts_rate / ONE_MILLION
+
+        image_costs: list[tuple[int, Decimal]] = []
+        image_usd = Decimal("0")
+        for visual in generated.visuals:
+            usage = visual.usage
+            scene_usd = (
+                Decimal(usage.text_input_tokens) * self._image_text_input_rate
+                + Decimal(usage.image_input_tokens) * self._image_input_rate
+                + Decimal(usage.image_output_tokens) * self._image_output_rate
+            ) / ONE_MILLION
+            image_usd += scene_usd
+            image_costs.append(
+                (
+                    visual.plan.position,
+                    (scene_usd * self._usd_to_brl).quantize(Decimal("0.0001")),
+                )
+            )
+
+        inspection = generated.inspection_usage
+        inspection_usd = (
+            Decimal(inspection.input_tokens) * self._inspection_input_rate
+            + Decimal(inspection.output_tokens) * self._inspection_output_rate
+        ) / ONE_MILLION
+        tts_brl = (tts_usd * self._usd_to_brl).quantize(Decimal("0.0001"))
+        image_brl = (image_usd * self._usd_to_brl).quantize(Decimal("0.0001"))
+        inspection_brl = (inspection_usd * self._usd_to_brl).quantize(Decimal("0.0001"))
+        return MediaCosts(
+            tts_usd=tts_usd.quantize(Decimal("0.000001")),
+            image_usd=image_usd.quantize(Decimal("0.000001")),
+            inspection_usd=inspection_usd.quantize(Decimal("0.000001")),
+            tts_brl=tts_brl,
+            image_brl=image_brl,
+            inspection_brl=inspection_brl,
+            total_brl=tts_brl + image_brl + inspection_brl,
+            image_brl_by_position=tuple(image_costs),
+        )
+
+    async def _resolve_visuals(
+        self,
+        context: MediaContext,
+        plans: tuple[ScenePlan, ...],
+        *,
+        idempotency_key: str,
+    ) -> tuple[GeneratedSceneVisual, ...]:
+        cached = await self._repository.find_cached_visuals(
+            tuple(plan.prompt_hash for plan in plans)
+        )
+        semaphore = asyncio.Semaphore(self._image_concurrency)
+
+        async def resolve(plan: ScenePlan) -> GeneratedSceneVisual:
+            cached_visual = cached.get(plan.prompt_hash)
+            if cached_visual is not None:
+                try:
+                    content = await self._storage.download(cached_visual.storage_key)
+                    if exact_checksum(content) != cached_visual.checksum_sha256:
+                        raise MediaQualityError("cached scene checksum mismatch")
+                    local = inspect_image(content)
+                    return GeneratedSceneVisual(
+                        plan=plan,
+                        content=content,
+                        model=cached_visual.model,
+                        revised_prompt=cached_visual.revised_prompt,
+                        perceptual_hash=local.perceptual_hash,
+                        cache_hit=True,
+                        source_asset_id=cached_visual.asset_id,
+                        inspection=SceneInspection(
+                            position=plan.position,
+                            approved=True,
+                            quality_score=100,
+                            contains_text_or_gibberish=False,
+                            contains_watermark_or_logo=False,
+                            contains_real_person_or_protected_character=False,
+                            caption_zone_clear=local.caption_zone_clear,
+                        ),
+                    )
+                except Exception as exc:
+                    self._logger.warning(
+                        "media_scene_cache_invalid",
+                        extra={
+                            "scene_position": plan.position,
+                            "source_asset_id": str(cached_visual.asset_id),
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+            async with semaphore:
+                try:
+                    visual = await self._provider.generate_visual(
+                        context,
+                        plan,
+                        idempotency_key=idempotency_key,
+                    )
+                except Exception as exc:
+                    self._logger.warning(
+                        "media_scene_provider_failed",
+                        extra={
+                            "scene_position": plan.position,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                    content = render_fallback_visual(plan)
+                    local = inspect_image(content)
+                    return GeneratedSceneVisual(
+                        plan=plan,
+                        content=content,
+                        model="orbita-fallback-v1",
+                        revised_prompt=None,
+                        perceptual_hash=local.perceptual_hash,
+                        inspection=SceneInspection(
+                            position=plan.position,
+                            approved=True,
+                            quality_score=88,
+                            contains_text_or_gibberish=False,
+                            contains_watermark_or_logo=False,
+                            contains_real_person_or_protected_character=False,
+                            caption_zone_clear=True,
+                            rejection_reasons=["fallback aplicado: falha do provedor visual"],
+                        ),
+                    )
+            local = inspect_image(visual.content)
+            return replace(visual, perceptual_hash=local.perceptual_hash)
+
+        return tuple(await asyncio.gather(*(resolve(plan) for plan in plans)))
+
+    async def _apply_visual_gates(
+        self,
+        visuals: tuple[GeneratedSceneVisual, ...],
+        *,
+        idempotency_key: str,
+    ) -> tuple[tuple[GeneratedSceneVisual, ...], InspectionUsage]:
+        generated = tuple(
+            visual
+            for visual in visuals
+            if not visual.cache_hit and visual.model != "orbita-fallback-v1"
+        )
+        inspections_by_position: dict[int, SceneInspection] = {}
+        inspection_usage = InspectionUsage()
+        if generated:
+            try:
+                inspections, inspection_usage = await self._provider.inspect_visuals(
+                    generated,
+                    idempotency_key=idempotency_key,
+                )
+            except Exception as exc:
+                self._logger.warning(
+                    "media_visual_inspection_failed",
+                    extra={"error_type": type(exc).__name__},
+                )
+                inspections = tuple(
+                    SceneInspection(
+                        position=visual.plan.position,
+                        approved=False,
+                        quality_score=0,
+                        contains_text_or_gibberish=False,
+                        contains_watermark_or_logo=False,
+                        contains_real_person_or_protected_character=False,
+                        caption_zone_clear=False,
+                        rejection_reasons=["inspeção remota indisponível"],
+                    )
+                    for visual in generated
+                )
+            inspections_by_position = {item.position: item for item in inspections}
+
+        recent_hashes = list(await self._repository.recent_visual_fingerprints())
+        accepted_hashes: list[str] = []
+        gated: list[GeneratedSceneVisual] = []
+        for visual in visuals:
+            inspection = visual.inspection or inspections_by_position.get(visual.plan.position)
+            if inspection is None:
+                raise MediaQualityError(f"scene {visual.plan.position} has no visual inspection")
+            too_similar = not visual.cache_hit and any(
+                perceptual_distance(visual.perceptual_hash, candidate) <= self._similarity_distance
+                for candidate in (*recent_hashes, *accepted_hashes)
+            )
+            if not inspection.approved or too_similar:
+                fallback = render_fallback_visual(visual.plan)
+                local = inspect_image(fallback)
+                reasons = list(inspection.rejection_reasons)
+                if too_similar:
+                    reasons.append("similaridade visual acima do limite")
+                visual = replace(
+                    visual,
+                    content=fallback,
+                    model="orbita-fallback-v1",
+                    revised_prompt=None,
+                    perceptual_hash=local.perceptual_hash,
+                    cache_hit=False,
+                    source_asset_id=None,
+                    inspection=SceneInspection(
+                        position=visual.plan.position,
+                        approved=True,
+                        quality_score=88,
+                        contains_text_or_gibberish=False,
+                        contains_watermark_or_logo=False,
+                        contains_real_person_or_protected_character=False,
+                        caption_zone_clear=True,
+                        rejection_reasons=[
+                            f"fallback aplicado: {reason}" for reason in reasons[:4]
+                        ],
+                    ),
+                )
+            else:
+                visual = replace(visual, inspection=inspection)
+            accepted_hashes.append(visual.perceptual_hash)
+            gated.append(visual)
+        return tuple(gated), inspection_usage
+
+    @staticmethod
+    def _scaled_scene_durations(
+        plans: tuple[ScenePlan, ...], target_duration: float
+    ) -> tuple[float, ...]:
+        declared = sum(plan.duration_seconds for plan in plans)
+        if declared <= 0:
+            raise MediaQualityError("declared scene duration must be positive")
+        durations = [target_duration * plan.duration_seconds / declared for plan in plans]
+        durations[-1] += target_duration - sum(durations)
+        return tuple(durations)
+
+    async def render(
+        self,
+        command: MessageEnvelope[MediaRenderRequested],
+    ) -> MediaPersistenceResult:
+        context = await self._repository.acquire(command)
+        if context is None:
+            return MediaPersistenceResult(video_asset_id=None, duplicate_message=True)
+        try:
+            await self._storage.ensure_ready()
+            plans = plan_scenes(context)
+            voiceover = await self._provider.generate_voiceover(
+                context,
+                idempotency_key=command.idempotency_key,
+            )
+
+            with tempfile.TemporaryDirectory(prefix="orbita-media-") as temp_dir:
+                directory = Path(temp_dir)
+                audio_path = directory / "voiceover.mp3"
+                subtitle_path = directory / "captions.srt"
+                video_path = directory / "video.mp4"
+                thumbnail_path = directory / "thumbnail.png"
+                audio_path.write_bytes(voiceover.content)
+                if self._tts_speed != 1.0:
+                    adjusted_audio_path = directory / "voiceover-adjusted.mp3"
+                    await self._renderer.adjust_audio_tempo(
+                        input_path=audio_path,
+                        output_path=adjusted_audio_path,
+                        tempo=self._tts_speed,
+                    )
+                    voiceover = replace(
+                        voiceover,
+                        content=adjusted_audio_path.read_bytes(),
+                    )
+                    audio_path.write_bytes(voiceover.content)
+
+                source_duration = await self._renderer.probe_duration(audio_path)
+                minimum_voice_duration = command.payload.minimum_duration_seconds * 0.75
+                maximum_voice_duration = command.payload.maximum_duration_seconds * 1.25
+                if not minimum_voice_duration <= source_duration <= maximum_voice_duration:
+                    raise MediaQualityError(
+                        "voiceover duration is outside the safe timeline adjustment range"
+                    )
+                visuals = await self._resolve_visuals(
+                    context,
+                    plans,
+                    idempotency_key=command.idempotency_key,
+                )
+                visuals, inspection_usage = await self._apply_visual_gates(
+                    visuals,
+                    idempotency_key=f"{command.idempotency_key}:inspection",
+                )
+                generated = GeneratedMedia(
+                    voiceover=voiceover,
+                    visuals=visuals,
+                    inspection_usage=inspection_usage,
+                )
+                target_duration = min(
+                    max(source_duration, command.payload.minimum_duration_seconds),
+                    command.payload.maximum_duration_seconds,
+                )
+                scene_durations = self._scaled_scene_durations(plans, target_duration)
+                subtitle_bytes = build_srt(context.script, target_duration).encode("utf-8")
+                subtitle_path.write_bytes(subtitle_bytes)
+                scene_paths: list[Path] = []
+                for visual in generated.visuals:
+                    path = directory / f"scene-{visual.plan.position:02}.png"
+                    path.write_bytes(visual.content)
+                    scene_paths.append(path)
+                await self._renderer.render_scenes(
+                    scene_paths=tuple(scene_paths),
+                    scene_plans=plans,
+                    scene_durations=scene_durations,
+                    audio_path=audio_path,
+                    subtitle_path=subtitle_path,
+                    output_path=video_path,
+                    width=command.payload.width,
+                    height=command.payload.height,
+                    source_duration=source_duration,
+                    target_duration=target_duration,
+                )
+                await self._renderer.extract_thumbnail(
+                    video_path=video_path,
+                    output_path=thumbnail_path,
+                )
+                probe = await self._renderer.probe_render(video_path)
+                if (probe.width, probe.height) != (
+                    command.payload.width,
+                    command.payload.height,
+                ):
+                    raise MediaQualityError("render dimensions do not match the request")
+                if probe.video_codec != "h264" or probe.audio_codec != "aac":
+                    raise MediaQualityError("render codecs are not H.264/AAC")
+                if abs(probe.duration_seconds - target_duration) > 0.75:
+                    raise MediaQualityError("render duration differs from the planned timeline")
+                video_bytes = video_path.read_bytes()
+                thumbnail_bytes = thumbnail_path.read_bytes()
+
+            prefix = f"topics/{context.topic_id}/scripts/{context.script_id}"
+            upload_payloads: list[tuple[str, bytes, str]] = [
+                (f"{prefix}/voiceover.mp3", generated.voiceover.content, "audio/mpeg"),
+                (f"{prefix}/captions.srt", subtitle_bytes, "application/x-subrip"),
+                (f"{prefix}/thumbnail.png", thumbnail_bytes, "image/png"),
+                (f"{prefix}/video.mp4", video_bytes, "video/mp4"),
+            ]
+            scene_keys: dict[int, str] = {}
+            for visual in generated.visuals:
+                if visual.cache_hit and visual.source_asset_id:
+                    cached = await self._repository.find_cached_visuals((visual.plan.prompt_hash,))
+                    key = cached[visual.plan.prompt_hash].storage_key
+                else:
+                    key = (
+                        f"{prefix}/scenes/{visual.plan.position:02}-"
+                        f"{visual.plan.prompt_hash[:12]}.png"
+                    )
+                    upload_payloads.append((key, visual.content, "image/png"))
+                scene_keys[visual.plan.position] = key
+            for key, content, mime_type in upload_payloads:
+                await self._storage.upload(key, content, mime_type)
+
+            now = datetime.now(UTC)
+            assets: list[StoredAsset] = []
+            assets.append(
+                StoredAsset(
+                    media_type=MediaType.VOICEOVER,
+                    storage_key=f"{prefix}/voiceover.mp3",
+                    mime_type="audio/mpeg",
+                    checksum_sha256=exact_checksum(generated.voiceover.content),
+                    duration_seconds=round(source_duration),
+                    license_data={"origin": "openai-generated", "usage": "owned-project"},
+                    generation_data={
+                        "provider": "openai",
+                        "model": generated.voiceover.model,
+                        "voice": generated.voiceover.voice,
+                        "media_message_id": str(command.message_id),
+                    },
+                )
+            )
+            for visual in generated.visuals:
+                assets.append(
+                    StoredAsset(
+                        media_type=MediaType.IMAGE,
+                        storage_key=scene_keys[visual.plan.position],
+                        mime_type="image/png",
+                        checksum_sha256=exact_checksum(visual.content),
+                        width=1024,
+                        height=1536,
+                        license_data={
+                            "origin": "cache" if visual.cache_hit else "generated",
+                            "license": "OpenAI provider output / ORBITA project use",
+                            "source_asset_id": (
+                                str(visual.source_asset_id) if visual.source_asset_id else None
+                            ),
+                            "evidence_urls": list(visual.plan.evidence_urls),
+                        },
+                        generation_data={
+                            "provider": "cache" if visual.cache_hit else "openai",
+                            "model": visual.model,
+                            "theme": THEME.name,
+                            "template": visual.plan.template.value,
+                            "scene_position": visual.plan.position,
+                            "prompt_hash": visual.plan.prompt_hash,
+                            "perceptual_hash": visual.perceptual_hash,
+                            "revised_prompt": visual.revised_prompt,
+                            "inspection": (
+                                visual.inspection.model_dump(mode="json")
+                                if visual.inspection
+                                else None
+                            ),
+                            "generated_at": now.isoformat(),
+                            "cache_expires_at": cache_expiry(self._cache_retention_days),
+                            "retention_policy": "reusable-final-asset",
+                            "media_message_id": str(command.message_id),
+                        },
+                    )
+                )
+            assets.extend(
+                [
+                    StoredAsset(
+                        media_type=MediaType.SUBTITLE,
+                        storage_key=f"{prefix}/captions.srt",
+                        mime_type="application/x-subrip",
+                        checksum_sha256=exact_checksum(subtitle_bytes),
+                        generation_data={
+                            "provider": "orbita",
+                            "safe_zone_bottom_px": THEME.bottom_safe_px,
+                            "media_message_id": str(command.message_id),
+                        },
+                    ),
+                    StoredAsset(
+                        media_type=MediaType.THUMBNAIL,
+                        storage_key=f"{prefix}/thumbnail.png",
+                        mime_type="image/png",
+                        checksum_sha256=exact_checksum(thumbnail_bytes),
+                        width=command.payload.width,
+                        height=command.payload.height,
+                        license_data={"origin": "rendered-from-owned-assets"},
+                        generation_data={
+                            "provider": "ffmpeg",
+                            "frame_seconds": 1.0,
+                            "media_message_id": str(command.message_id),
+                        },
+                    ),
+                    StoredAsset(
+                        media_type=MediaType.VIDEO,
+                        storage_key=f"{prefix}/video.mp4",
+                        mime_type="video/mp4",
+                        checksum_sha256=exact_checksum(video_bytes),
+                        width=probe.width,
+                        height=probe.height,
+                        duration_seconds=round(probe.duration_seconds),
+                        license_data={
+                            "origin": "rendered-from-owned-assets",
+                            "soundtrack": "procedural-synthesis-orbita-v1",
+                        },
+                        generation_data={
+                            "provider": "ffmpeg",
+                            "theme": THEME.name,
+                            "scene_count": len(plans),
+                            "templates": [plan.template.value for plan in plans],
+                            "video_codec": probe.video_codec,
+                            "audio_codec": probe.audio_codec,
+                            "soundtrack": "procedural-synthesis-orbita-v1",
+                            "media_message_id": str(command.message_id),
+                        },
+                    ),
+                ]
+            )
+            costs = self.calculate_costs(context.script, generated)
+            persistence = await self._repository.persist(
+                command,
+                context,
+                generated,
+                tuple(assets),
+                costs,
+            )
+        except Exception:
+            await self._repository.release(command)
+            raise
+        self._logger.info(
+            "media_render_completed",
+            extra={
+                "message_id": str(command.message_id),
+                "topic_id": str(context.topic_id),
+                "script_id": str(context.script_id),
+                "video_asset_id": str(persistence.video_asset_id),
+                "duration_seconds": round(probe.duration_seconds),
+                "scene_count": len(plans),
+                "cache_hits": sum(visual.cache_hit for visual in generated.visuals),
+                "cost_brl": str(costs.total_brl),
+            },
+        )
+        return persistence

@@ -1,0 +1,600 @@
+from __future__ import annotations
+
+import base64
+import uuid
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from packages.contracts.messages import (
+    MediaRenderRequested,
+    MessageEnvelope,
+    MessageType,
+    ScriptReady,
+)
+from packages.database.models import OutboxMessage, ProcessedMessage
+from packages.domain.enums import MediaType
+from packages.media.catalog import inspect_image, perceptual_distance, render_fallback_visual
+from packages.media.provider import OpenAIMediaProvider
+from packages.media.renderer import RenderProbe
+from packages.media.schemas import (
+    GeneratedSceneVisual,
+    GeneratedVoiceover,
+    ImageUsage,
+    InspectionUsage,
+    MediaContext,
+    MediaPersistenceResult,
+    SceneContext,
+    SceneInspection,
+    SpeechUsage,
+)
+from packages.media.service import MediaQualityError, MediaService
+from packages.media.subtitles import build_srt, caption_chunks
+from packages.media.visual_identity import plan_scenes
+from packages.runtime.pipeline_coordinator import PipelineCoordinator
+
+
+def media_context() -> MediaContext:
+    narrations = tuple(
+        " ".join(f"palavra{position}_{index}" for index in range(15)) for position in range(1, 9)
+    )
+    scenes = tuple(
+        SceneContext(
+            position=position,
+            narration=narrations[position - 1],
+            visual_direction=(
+                "comparação entre duas tecnologias"
+                if position == 4
+                else "mapa das regiões brasileiras"
+                if position == 5
+                else "linha do tempo da evolução"
+                if position == 6
+                else "contexto tecnológico abstrato"
+            ),
+            evidence_urls=(f"https://example.com/{position}",),
+            on_screen_text=f"Ponto {position}",
+            duration_seconds=9,
+        )
+        for position in range(1, 9)
+    )
+    return MediaContext(
+        topic_id=uuid.uuid4(),
+        topic_title="Inteligência artificial brasileira",
+        topic_summary="Uma nova plataforma brasileira ganhou usuários.",
+        script_id=uuid.uuid4(),
+        script=" ".join(narrations),
+        video_asset_id=uuid.uuid4(),
+        scenes=scenes,
+        publication_title="IA brasileira muda de escala",
+    )
+
+
+def media_command(context: MediaContext) -> MessageEnvelope[MediaRenderRequested]:
+    return MessageEnvelope[MediaRenderRequested](
+        message_type=MessageType.MEDIA_RENDER_REQUESTED,
+        producer="test",
+        idempotency_key=f"media:{context.script_id}",
+        payload=MediaRenderRequested(
+            topic_id=context.topic_id,
+            script_id=context.script_id,
+        ),
+    )
+
+
+def test_subtitles_are_chunked_and_cover_the_full_duration() -> None:
+    script = " ".join(f"palavra{index}" for index in range(18))
+    assert [len(chunk.split()) for chunk in caption_chunks(script)] == [8, 8, 2]
+    srt = build_srt(script, 65)
+    assert "00:00:00,000 -->" in srt
+    assert "00:01:05,000" in srt
+
+
+def test_visual_planner_creates_varied_safe_scene_templates() -> None:
+    context = media_context()
+    plans = plan_scenes(context)
+
+    assert len(plans) == 8
+    assert plans[0].template.value == "opener"
+    assert plans[-1].template.value == "conclusion"
+    assert len({plan.template for plan in plans}) >= 6
+    assert any(plan.template.value == "map" for plan in plans)
+    assert all("Não inclua palavras" in plan.prompt for plan in plans)
+    assert all(len(plan.prompt_hash) == 64 for plan in plans)
+
+
+def test_fallback_visual_is_valid_and_templates_are_visually_distinct() -> None:
+    plans = plan_scenes(media_context())
+    first = inspect_image(render_fallback_visual(plans[0]))
+    second = inspect_image(render_fallback_visual(plans[3]))
+
+    assert (first.width, first.height) == (1024, 1536)
+    assert first.caption_zone_clear is True
+    assert perceptual_distance(first.perceptual_hash, second.perceptual_hash) > 3
+
+
+class FakeSpeech:
+    def __init__(self) -> None:
+        self.kwargs: dict[str, object] = {}
+
+    async def create(self, **kwargs: object) -> SimpleNamespace:
+        self.kwargs = kwargs
+        return SimpleNamespace(content=b"mp3")
+
+
+class FakeImages:
+    def __init__(self) -> None:
+        self.kwargs: dict[str, object] = {}
+
+    async def generate(self, **kwargs: object) -> SimpleNamespace:
+        self.kwargs = kwargs
+        details = SimpleNamespace(text_tokens=12, image_tokens=0)
+        output_details = SimpleNamespace(text_tokens=0, image_tokens=345)
+        png = render_fallback_visual(plan_scenes(media_context())[0])
+        return SimpleNamespace(
+            data=[
+                SimpleNamespace(
+                    b64_json=base64.b64encode(png).decode(),
+                    revised_prompt="revised",
+                )
+            ],
+            usage=SimpleNamespace(
+                input_tokens_details=details,
+                output_tokens_details=output_details,
+            ),
+        )
+
+
+class FakeChatCompletions:
+    def __init__(self, transcript: str) -> None:
+        self.transcript = transcript
+        self.kwargs: dict[str, object] = {}
+
+    async def create(self, **kwargs: object) -> SimpleNamespace:
+        self.kwargs = kwargs
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        audio=SimpleNamespace(data="bXAz", transcript=self.transcript)
+                    )
+                )
+            ],
+            usage=SimpleNamespace(
+                prompt_tokens=80,
+                prompt_tokens_details=SimpleNamespace(audio_tokens=0),
+                completion_tokens_details=SimpleNamespace(audio_tokens=1_000),
+            ),
+        )
+
+
+def provider(client: object) -> OpenAIMediaProvider:
+    return OpenAIMediaProvider(
+        client,  # type: ignore[arg-type]
+        tts_model="gpt-audio-1.5",
+        tts_voice="cedar",
+        tts_speed=1.08,
+        tts_instructions="Narre naturalmente em português brasileiro.",
+        image_model="gpt-image-2",
+        image_quality="low",
+        vision_model="gpt-5.6-luna",
+    )
+
+
+@pytest.mark.asyncio
+async def test_openai_media_provider_uses_bounded_vertical_scene_requests() -> None:
+    images = FakeImages()
+    client = SimpleNamespace(images=images)
+    context = media_context()
+    plan = plan_scenes(context)[0]
+
+    result = await provider(client).generate_visual(
+        context,
+        plan,
+        idempotency_key="media:key",
+    )
+
+    assert result.content.startswith(b"\x89PNG")
+    assert images.kwargs["size"] == "1024x1536"
+    assert images.kwargs["quality"] == "low"
+    assert images.kwargs["prompt"] == plan.prompt
+    assert result.usage.image_output_tokens == 345
+
+
+@pytest.mark.asyncio
+async def test_openai_audio_narration_is_controllable_and_script_safe() -> None:
+    context = media_context()
+    completions = FakeChatCompletions(context.script)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+
+    result = await provider(client).generate_voiceover(
+        context,
+        idempotency_key="media:natural",
+    )
+
+    assert result.content == b"mp3"
+    assert completions.kwargs["modalities"] == ["text", "audio"]
+    assert completions.kwargs["audio"] == {"voice": "cedar", "format": "mp3"}
+    assert completions.kwargs["timeout"] == 300.0
+    assert result.usage.text_input_tokens == 80
+    assert result.usage.audio_output_tokens == 1_000
+
+
+@pytest.mark.asyncio
+async def test_openai_audio_narration_rejects_changed_script() -> None:
+    context = media_context()
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeChatCompletions("roteiro alterado"))
+    )
+
+    with pytest.raises(RuntimeError, match="changed the approved script"):
+        await provider(client).generate_voiceover(
+            context,
+            idempotency_key="media:changed",
+        )
+
+
+@pytest.mark.asyncio
+async def test_openai_speech_endpoint_uses_pinned_tts_model_and_cedar() -> None:
+    context = media_context()
+    speech = FakeSpeech()
+    client = SimpleNamespace(audio=SimpleNamespace(speech=speech))
+    speech_provider = OpenAIMediaProvider(
+        client,  # type: ignore[arg-type]
+        tts_model="gpt-4o-mini-tts-2025-12-15",
+        tts_voice="cedar",
+        tts_speed=1.08,
+        tts_instructions="Fale naturalmente em português brasileiro.",
+        image_model="gpt-image-2",
+        image_quality="low",
+        vision_model="gpt-5.6-luna",
+    )
+
+    result = await speech_provider.generate_voiceover(
+        context,
+        idempotency_key="media:speech",
+    )
+
+    assert result.content == b"mp3"
+    assert speech.kwargs["model"] == "gpt-4o-mini-tts-2025-12-15"
+    assert speech.kwargs["voice"] == "cedar"
+    assert speech.kwargs["input"] == context.script
+    assert speech.kwargs["instructions"] == "Fale naturalmente em português brasileiro."
+    assert "speed" not in speech.kwargs
+
+
+class FakeRepository:
+    def __init__(self, context: MediaContext) -> None:
+        self.context = context
+        self.persisted_assets = ()
+        self.costs = None
+        self.released = False
+
+    async def acquire(self, command: object) -> MediaContext:
+        return self.context
+
+    async def release(self, command: object) -> None:
+        self.released = True
+
+    async def find_cached_visuals(self, prompt_hashes: tuple[str, ...]):
+        return {}
+
+    async def recent_visual_fingerprints(self):
+        return ()
+
+    async def persist(self, command, context, generated, assets, costs):
+        self.persisted_assets = assets
+        self.costs = costs
+        return MediaPersistenceResult(video_asset_id=context.video_asset_id)
+
+
+class FakeProvider:
+    def __init__(self) -> None:
+        self.called = False
+        self.visual_calls = 0
+
+    async def generate_voiceover(
+        self, context: MediaContext, *, idempotency_key: str
+    ) -> GeneratedVoiceover:
+        self.called = True
+        return GeneratedVoiceover(
+            content=b"fake-mp3",
+            model="gpt-audio-1.5",
+            voice="cedar",
+            usage=SpeechUsage(text_input_tokens=100, audio_output_tokens=1_000),
+        )
+
+    async def generate_visual(
+        self,
+        context: MediaContext,
+        plan,
+        *,
+        idempotency_key: str,
+    ) -> GeneratedSceneVisual:
+        self.called = True
+        self.visual_calls += 1
+        content = render_fallback_visual(plan)
+        return GeneratedSceneVisual(
+            plan=plan,
+            content=content,
+            model="gpt-image-2",
+            revised_prompt="revised",
+            usage=ImageUsage(text_input_tokens=10, image_output_tokens=300),
+        )
+
+    async def inspect_visuals(self, visuals, *, idempotency_key: str):
+        return (
+            tuple(
+                SceneInspection(
+                    position=visual.plan.position,
+                    approved=True,
+                    quality_score=95,
+                    contains_text_or_gibberish=False,
+                    contains_watermark_or_logo=False,
+                    contains_real_person_or_protected_character=False,
+                    caption_zone_clear=True,
+                )
+                for visual in visuals
+            ),
+            InspectionUsage(model="gpt-5.6-luna", input_tokens=500, output_tokens=100),
+        )
+
+
+class FakeStorage:
+    def __init__(self) -> None:
+        self.uploads: list[tuple[str, bytes, str]] = []
+        self.objects: dict[str, bytes] = {}
+
+    async def upload(self, key: str, content: bytes, mime_type: str) -> None:
+        self.uploads.append((key, content, mime_type))
+        self.objects[key] = content
+
+    async def download(self, key: str) -> bytes:
+        return self.objects[key]
+
+    async def ensure_ready(self) -> None:
+        return None
+
+
+class FakeRenderer:
+    def __init__(self, *, source_duration: float = 70.0) -> None:
+        self.adjusted_tempo: float | None = None
+        self.scene_count = 0
+        self.source_duration = source_duration
+
+    async def adjust_audio_tempo(self, **kwargs: object) -> None:
+        self.adjusted_tempo = float(kwargs["tempo"])
+        output_path = kwargs["output_path"]
+        assert isinstance(output_path, Path)
+        output_path.write_bytes(b"adjusted-mp3")
+
+    async def probe_duration(self, audio_path: Path) -> float:
+        return self.source_duration
+
+    async def render_scenes(self, **kwargs: object) -> None:
+        scene_paths = kwargs["scene_paths"]
+        assert isinstance(scene_paths, tuple)
+        self.scene_count = len(scene_paths)
+        output_path = kwargs["output_path"]
+        assert isinstance(output_path, Path)
+        output_path.write_bytes(b"rendered-video")
+
+    async def extract_thumbnail(self, **kwargs: object) -> None:
+        output_path = kwargs["output_path"]
+        assert isinstance(output_path, Path)
+        output_path.write_bytes(b"thumbnail")
+
+    async def probe_render(self, video_path: Path) -> RenderProbe:
+        return RenderProbe(
+            duration_seconds=70,
+            width=1080,
+            height=1920,
+            video_codec="h264",
+            audio_codec="aac",
+        )
+
+
+def build_service(
+    context: MediaContext,
+    *,
+    provider_instance: FakeProvider | None = None,
+    storage: FakeStorage | None = None,
+    renderer: FakeRenderer | None = None,
+):
+    repository = FakeRepository(context)
+    provider_instance = provider_instance or FakeProvider()
+    storage = storage or FakeStorage()
+    renderer = renderer or FakeRenderer()
+    service = MediaService(
+        provider_instance,  # type: ignore[arg-type]
+        repository,  # type: ignore[arg-type]
+        storage,  # type: ignore[arg-type]
+        renderer,  # type: ignore[arg-type]
+        SimpleNamespace(  # type: ignore[arg-type]
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        ),
+        tts_cost_usd_per_million_characters=Decimal("15"),
+        tts_text_input_cost_usd_per_million=Decimal("2.5"),
+        tts_audio_output_cost_usd_per_million=Decimal("64"),
+        image_text_input_cost_usd_per_million=Decimal("5"),
+        image_input_cost_usd_per_million=Decimal("8"),
+        image_output_cost_usd_per_million=Decimal("30"),
+        inspection_input_cost_usd_per_million=Decimal("1"),
+        inspection_output_cost_usd_per_million=Decimal("6"),
+        usd_to_brl=Decimal("5.10"),
+        tts_speed=1.08,
+        similarity_distance=0,
+    )
+    return service, repository, provider_instance, storage, renderer
+
+
+@pytest.mark.asyncio
+async def test_media_service_renders_multiscene_package_with_thumbnail() -> None:
+    context = media_context()
+    service, repository, _, storage, renderer = build_service(context)
+
+    result = await service.render(media_command(context))
+
+    assert result.video_asset_id == context.video_asset_id
+    assert renderer.scene_count == 8
+    assert renderer.adjusted_tempo == 1.08
+    assert len(repository.persisted_assets) == 12
+    assert len(storage.uploads) == 12
+    assert {asset.media_type for asset in repository.persisted_assets} == set(MediaType)
+    images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
+    assert len(images) == 8
+    assert len({asset.generation_data["template"] for asset in images}) >= 6
+    video = next(
+        asset for asset in repository.persisted_assets if asset.media_type == MediaType.VIDEO
+    )
+    assert video.duration_seconds == 70
+    assert video.generation_data["soundtrack"] == "procedural-synthesis-orbita-v1"
+    assert repository.costs.total_brl > 0
+
+
+@pytest.mark.asyncio
+async def test_media_service_degrades_to_local_scenes_when_image_provider_fails() -> None:
+    class FailingImageProvider(FakeProvider):
+        async def generate_visual(self, context, plan, *, idempotency_key: str):
+            raise ConnectionError("image provider unavailable")
+
+        async def inspect_visuals(self, visuals, *, idempotency_key: str):
+            raise AssertionError("local fallback scenes must not require remote inspection")
+
+    context = media_context()
+    service, repository, _, _, renderer = build_service(
+        context,
+        provider_instance=FailingImageProvider(),
+    )
+
+    result = await service.render(media_command(context))
+
+    assert result.video_asset_id == context.video_asset_id
+    assert renderer.scene_count == 8
+    images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
+    assert len(images) == 8
+    assert all(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images)
+
+
+@pytest.mark.asyncio
+async def test_media_service_checks_storage_before_paid_provider_calls() -> None:
+    class UnavailableStorage(FakeStorage):
+        async def ensure_ready(self) -> None:
+            raise ConnectionError("storage unavailable")
+
+    context = media_context()
+    provider_instance = FakeProvider()
+    service, repository, _, _, _ = build_service(
+        context,
+        provider_instance=provider_instance,
+        storage=UnavailableStorage(),
+    )
+
+    with pytest.raises(ConnectionError, match="storage unavailable"):
+        await service.render(media_command(context))
+
+    assert provider_instance.called is False
+    assert repository.released is True
+
+
+@pytest.mark.asyncio
+async def test_media_service_rejects_abnormal_voice_before_visual_generation() -> None:
+    context = media_context()
+    provider_instance = FakeProvider()
+    service, repository, _, _, _ = build_service(
+        context,
+        provider_instance=provider_instance,
+        renderer=FakeRenderer(source_duration=742.0),
+    )
+
+    with pytest.raises(MediaQualityError, match="safe timeline adjustment range"):
+        await service.render(media_command(context))
+
+    assert provider_instance.visual_calls == 0
+    assert repository.released is True
+
+
+@pytest.mark.asyncio
+async def test_media_service_does_not_reject_an_intentional_cache_hit_as_duplicate() -> None:
+    context = media_context()
+    service, repository, _, _, _ = build_service(context)
+    plan = plan_scenes(context)[0]
+    content = render_fallback_visual(plan)
+    fingerprint = inspect_image(content).perceptual_hash
+
+    async def fingerprints() -> tuple[str, ...]:
+        return (fingerprint,)
+
+    repository.recent_visual_fingerprints = fingerprints  # type: ignore[method-assign]
+    visual = GeneratedSceneVisual(
+        plan=plan,
+        content=content,
+        model="gpt-image-2",
+        revised_prompt="cached",
+        perceptual_hash=fingerprint,
+        cache_hit=True,
+        source_asset_id=uuid.uuid4(),
+        inspection=SceneInspection(
+            position=plan.position,
+            approved=True,
+            quality_score=95,
+            contains_text_or_gibberish=False,
+            contains_watermark_or_logo=False,
+            contains_real_person_or_protected_character=False,
+            caption_zone_clear=True,
+        ),
+    )
+
+    visuals, _ = await service._apply_visual_gates((visual,), idempotency_key="cache:test")
+
+    assert visuals[0].model == "gpt-image-2"
+    assert visuals[0].cache_hit is True
+
+
+class FakeSession:
+    def __init__(self) -> None:
+        self.added: list[object] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    def begin(self):
+        return self
+
+    async def get(self, model: object, identity: object):
+        return None
+
+    def add(self, value: object) -> None:
+        self.added.append(value)
+
+
+@pytest.mark.asyncio
+async def test_pipeline_coordinator_persists_media_command_and_processed_marker() -> None:
+    session = FakeSession()
+    coordinator = PipelineCoordinator(
+        lambda: session,  # type: ignore[arg-type]
+        SimpleNamespace(),  # type: ignore[arg-type]
+        SimpleNamespace(info=lambda *args, **kwargs: None),  # type: ignore[arg-type]
+    )
+    event = MessageEnvelope[ScriptReady](
+        message_type=MessageType.SCRIPT_READY,
+        producer="research-agent",
+        idempotency_key="script-ready:test",
+        payload=ScriptReady(
+            topic_id=uuid.uuid4(),
+            script_id=uuid.uuid4(),
+            quality_score=92,
+        ),
+    )
+    assert await coordinator.coordinate_script(event) is True
+    outbox = next(value for value in session.added if isinstance(value, OutboxMessage))
+    processed = next(value for value in session.added if isinstance(value, ProcessedMessage))
+    assert outbox.message_type == MessageType.MEDIA_RENDER_REQUESTED
+    command = MessageEnvelope[MediaRenderRequested].model_validate(outbox.payload)
+    assert command.payload.script_id == event.payload.script_id
+    assert processed.message_id == event.message_id

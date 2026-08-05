@@ -37,6 +37,16 @@ scans are submitted through `POST /commands/trend-scan` with a required `Idempot
 header. Collector and scoring configuration is documented in
 [`docs/architecture/trend-radar.md`](docs/architecture/trend-radar.md).
 
+Topic research is submitted through `POST /commands/research-topic`. The OpenAI provider,
+cost controls, idempotency and operational checks are documented in
+[`docs/architecture/research-agent.md`](docs/architecture/research-agent.md).
+
+The `script.ready` to vertical-video pipeline, provider accounting and rendering checks are
+documented in [`docs/architecture/media-worker.md`](docs/architecture/media-worker.md).
+
+Account isolation, credential handling and MVP spending limits are documented in
+[`docs/operations/security-and-cost-policy.md`](docs/operations/security-and-cost-policy.md).
+
 ## Branching
 
 `main` is the protected, releasable branch. Work is performed in short-lived branches:

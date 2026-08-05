@@ -30,3 +30,8 @@ version and a compatibility period.
 `topic.discovered` includes `topic_id`, title, category and trend score. Schema version 1 also
 supports the additive `source_count` and `score_explanation` fields so downstream research can
 inspect why a topic was selected.
+
+The scheduler coordinates `script.ready` into one `media.render.requested` command using the
+event message ID as the stable idempotency key. `media.ready` identifies the final video
+`MediaAsset` and carries its SHA-256 checksum; voiceover, source image and subtitles remain
+associated with the same script in PostgreSQL.

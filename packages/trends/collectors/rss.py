@@ -60,21 +60,30 @@ class RssCollector:
         categories: Sequence[str],
         limit: int,
     ) -> list[RawTrendSignal]:
+        if not self._feed_urls or limit <= 0:
+            return []
         category = categories[0] if categories else "technology"
         captured_at = datetime.now(UTC)
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=15.0, follow_redirects=True)
         signals: list[RawTrendSignal] = []
+        errors: list[Exception] = []
+        per_feed_limit = max(1, (limit + len(self._feed_urls) - 1) // len(self._feed_urls))
         try:
             for feed_url in self._feed_urls:
-                response = await client.get(feed_url)
-                response.raise_for_status()
-                root = ElementTree.fromstring(response.content)
+                try:
+                    response = await client.get(feed_url)
+                    response.raise_for_status()
+                    root = ElementTree.fromstring(response.content)
+                except (httpx.HTTPError, ElementTree.ParseError) as exc:
+                    errors.append(exc)
+                    continue
                 entries = [
                     element
                     for element in root.iter()
                     if element.tag.rsplit("}", 1)[-1].lower() in {"item", "entry"}
                 ]
+                feed_signal_count = 0
                 for entry in entries:
                     title = _child_text(entry, ("title",))
                     url = _entry_url(entry)
@@ -99,9 +108,12 @@ class RssCollector:
                             ),
                         )
                     )
-                    if len(signals) >= limit:
-                        return signals
+                    feed_signal_count += 1
+                    if feed_signal_count >= per_feed_limit:
+                        break
         finally:
             if owns_client:
                 await client.aclose()
-        return signals
+        if not signals and errors:
+            raise errors[0]
+        return signals[:limit]

@@ -8,6 +8,13 @@ from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any, cast
 
+from openai import (
+    AsyncOpenAI,
+    AuthenticationError,
+    BadRequestError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
@@ -17,25 +24,76 @@ from packages.contracts.messages import (
     MessageEnvelope,
     MessageType,
 )
+from packages.database.session import database_session_factory
+from packages.media.provider import OpenAIMediaProvider
+from packages.media.renderer import FFmpegRenderer
+from packages.media.repository import MediaInProgressError, MediaRepository
+from packages.media.service import MediaService
+from packages.media.storage import ObjectStorage
 from packages.observability.logging import configure_logging
 from packages.runtime.streams import (
+    DEAD_LETTER_STREAM,
     EVENTS_STREAM,
     MEDIA_COMMAND_STREAM,
+    MESSAGE_FIELD,
     SMOKE_IDEMPOTENCY_PREFIX,
     close_redis_client,
     message_json_from_stream_fields,
     publish_envelope,
     redis_client,
 )
-from packages.settings.config import get_settings
+from packages.settings.config import Settings, get_settings
 
 SERVICE_NAME = "media-worker"
 CONSUMER_GROUP = "media-worker"
 READ_BLOCK_MILLISECONDS = 1_000
 READ_COUNT = 5
+STALE_MESSAGE_IDLE_MILLISECONDS = 30_000
 SMOKE_CHECKSUM_SHA256 = "0" * 64
 
 StreamResponse = list[tuple[str, list[tuple[str, dict[str, object]]]]]
+
+
+def build_service(settings: Settings, client: AsyncOpenAI, logger: Any) -> MediaService:
+    return MediaService(
+        OpenAIMediaProvider(
+            client,
+            tts_model=settings.media_tts_model,
+            tts_voice=settings.media_tts_voice,
+            tts_speed=settings.media_tts_speed,
+            tts_instructions=settings.media_tts_instructions,
+            image_model=settings.media_image_model,
+            image_quality=settings.media_image_quality,
+            vision_model=settings.media_vision_model,
+        ),
+        MediaRepository(database_session_factory()),
+        ObjectStorage(
+            endpoint_url=settings.s3_endpoint,
+            access_key=settings.s3_access_key.get_secret_value(),
+            secret_key=settings.s3_secret_key.get_secret_value(),
+            bucket=settings.s3_bucket,
+            region=settings.s3_region,
+            auto_create_bucket=settings.s3_auto_create_bucket,
+        ),
+        FFmpegRenderer(
+            ffmpeg_path=settings.media_ffmpeg_path,
+            ffprobe_path=settings.media_ffprobe_path,
+        ),
+        logger,
+        tts_cost_usd_per_million_characters=settings.media_tts_cost_usd_per_million_characters,
+        tts_text_input_cost_usd_per_million=settings.media_tts_text_input_cost_usd_per_million,
+        tts_audio_output_cost_usd_per_million=settings.media_tts_audio_output_cost_usd_per_million,
+        image_text_input_cost_usd_per_million=settings.media_image_text_input_cost_usd_per_million,
+        image_input_cost_usd_per_million=settings.media_image_input_cost_usd_per_million,
+        image_output_cost_usd_per_million=settings.media_image_output_cost_usd_per_million,
+        inspection_input_cost_usd_per_million=(settings.media_vision_input_cost_usd_per_million),
+        inspection_output_cost_usd_per_million=(settings.media_vision_output_cost_usd_per_million),
+        usd_to_brl=settings.media_usd_to_brl,
+        tts_speed=settings.media_tts_speed,
+        image_concurrency=settings.media_image_concurrency,
+        cache_retention_days=settings.media_cache_retention_days,
+        similarity_distance=settings.media_similarity_distance,
+    )
 
 
 async def ensure_consumer_group(client: Redis) -> None:
@@ -64,6 +122,21 @@ async def read_commands(client: Redis, consumer_name: str) -> StreamResponse:
     )
 
 
+async def claim_stale(client: Redis, consumer_name: str) -> list[tuple[str, dict[str, object]]]:
+    response = cast(
+        tuple[str, list[tuple[str, dict[str, object]]], list[str]],
+        await client.xautoclaim(  # pyright: ignore[reportUnknownMemberType]
+            MEDIA_COMMAND_STREAM,
+            CONSUMER_GROUP,
+            consumer_name,
+            min_idle_time=STALE_MESSAGE_IDLE_MILLISECONDS,
+            start_id="0-0",
+            count=READ_COUNT,
+        ),
+    )
+    return response[1]
+
+
 async def acknowledge(client: Redis, stream_id: str) -> None:
     await client.xack(  # pyright: ignore[reportUnknownMemberType]
         MEDIA_COMMAND_STREAM,
@@ -72,10 +145,42 @@ async def acknowledge(client: Redis, stream_id: str) -> None:
     )
 
 
+async def delivery_count(client: Redis, stream_id: str) -> int:
+    entries = await client.xpending_range(  # pyright: ignore[reportUnknownMemberType]
+        MEDIA_COMMAND_STREAM,
+        CONSUMER_GROUP,
+        min=stream_id,
+        max=stream_id,
+        count=1,
+    )
+    if not entries:
+        return 1
+    return int(entries[0].get("times_delivered", 1))
+
+
+async def move_to_dead_letter(
+    client: Redis,
+    stream_id: str,
+    fields: Mapping[str, object],
+    exc: Exception,
+) -> None:
+    await client.xadd(  # pyright: ignore[reportUnknownMemberType]
+        DEAD_LETTER_STREAM,
+        {
+            MESSAGE_FIELD: message_json_from_stream_fields(fields),
+            "consumer": CONSUMER_GROUP,
+            "source_stream": MEDIA_COMMAND_STREAM,
+            "source_stream_id": stream_id,
+            "error_type": type(exc).__name__,
+        },
+    )
+    await acknowledge(client, stream_id)
+
+
 async def publish_smoke_result(
     client: Redis,
     command: MessageEnvelope[MediaRenderRequested],
-) -> str:
+) -> None:
     event = MessageEnvelope[MediaReady](
         message_type=MessageType.MEDIA_READY,
         producer=SERVICE_NAME,
@@ -90,11 +195,12 @@ async def publish_smoke_result(
             checksum_sha256=SMOKE_CHECKSUM_SHA256,
         ),
     )
-    return await publish_envelope(client, EVENTS_STREAM, event)
+    await publish_envelope(client, EVENTS_STREAM, event)
 
 
 async def handle_command(
     client: Redis,
+    service: MediaService,
     logger: Any,
     stream_id: str,
     fields: Mapping[str, object],
@@ -102,56 +208,97 @@ async def handle_command(
     command = MessageEnvelope[MediaRenderRequested].model_validate_json(
         message_json_from_stream_fields(fields)
     )
-
-    if (
-        command.message_type != MessageType.MEDIA_RENDER_REQUESTED
-        or not command.idempotency_key.startswith(SMOKE_IDEMPOTENCY_PREFIX)
-    ):
-        logger.info(
-            "media_command_left_pending",
-            extra={
-                "correlation_id": str(command.correlation_id),
-                "message_id": str(command.message_id),
-            },
-        )
-        return
-
-    event_stream_id = await publish_smoke_result(client, command)
+    if command.message_type != MessageType.MEDIA_RENDER_REQUESTED:
+        raise ValueError(f"unexpected message type: {command.message_type}")
+    if command.idempotency_key.startswith(SMOKE_IDEMPOTENCY_PREFIX):
+        await publish_smoke_result(client, command)
+        duplicate = False
+    else:
+        result = await service.render(command)
+        duplicate = result.duplicate_message
     await acknowledge(client, stream_id)
-
     logger.info(
-        "smoke_media_render_completed",
+        "media_command_acknowledged",
         extra={
-            "correlation_id": str(command.correlation_id),
             "message_id": str(command.message_id),
-            "stream_id": event_stream_id,
+            "stream_id": stream_id,
+            "duplicate": duplicate,
         },
+    )
+
+
+def is_permanent_failure(exc: Exception) -> bool:
+    return isinstance(
+        exc,
+        (
+            AuthenticationError,
+            BadRequestError,
+            NotFoundError,
+            PermissionDeniedError,
+            LookupError,
+            ValueError,
+        ),
     )
 
 
 async def serve() -> None:
     settings = get_settings()
     logger = configure_logging(SERVICE_NAME, settings.log_level)
+    api_key = settings.openai_api_key.get_secret_value()
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is required by media-worker")
+
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
-
     for signal_name in (signal.SIGINT, signal.SIGTERM):
         with suppress(NotImplementedError):
             loop.add_signal_handler(signal_name, stop_event.set)
 
-    client = redis_client()
+    redis = redis_client()
+    openai_client = AsyncOpenAI(api_key=api_key, max_retries=2, timeout=120.0)
+    service = build_service(settings, openai_client, logger)
     consumer_name = os.getenv("HOSTNAME", SERVICE_NAME)
-
     try:
-        await ensure_consumer_group(client)
-        logger.info("service_started")
-
+        await ensure_consumer_group(redis)
+        logger.info(
+            "service_started",
+            extra={
+                "tts_model": settings.media_tts_model,
+                "image_model": settings.media_image_model,
+            },
+        )
         while not stop_event.is_set():
-            for _, messages in await read_commands(client, consumer_name):
+            recovered = await claim_stale(redis, consumer_name)
+            batches = (
+                [(MEDIA_COMMAND_STREAM, recovered)]
+                if recovered
+                else await read_commands(redis, consumer_name)
+            )
+            for _, messages in batches:
                 for stream_id, fields in messages:
-                    await handle_command(client, logger, str(stream_id), fields)
+                    try:
+                        await handle_command(redis, service, logger, str(stream_id), fields)
+                    except Exception as exc:
+                        deliveries = await delivery_count(redis, str(stream_id))
+                        should_dead_letter = not isinstance(exc, MediaInProgressError) and (
+                            is_permanent_failure(exc) or deliveries >= 3
+                        )
+                        if should_dead_letter:
+                            await move_to_dead_letter(redis, str(stream_id), fields, exc)
+                        logger.exception(
+                            "media_command_failed",
+                            extra={
+                                "stream_id": str(stream_id),
+                                "error_type": type(exc).__name__,
+                                "deliveries": deliveries,
+                                "dead_lettered": should_dead_letter,
+                            },
+                        )
+                        if isinstance(exc, MediaInProgressError):
+                            await asyncio.sleep(1)
     finally:
-        await close_redis_client(client)
+        await openai_client.close()
+        await close_redis_client(redis)
         logger.info("service_stopped")
 
 

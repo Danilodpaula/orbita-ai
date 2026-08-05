@@ -1,7 +1,15 @@
+from decimal import Decimal
 from functools import lru_cache
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_BRAZILIAN_TECH_FEEDS = (
+    "https://tecnoblog.net/feed/",
+    "https://canaltech.com.br/rss/",
+    "https://olhardigital.com.br/feed/",
+    "https://agenciabrasil.ebc.com.br/rss/ultimasnoticias/feed.xml",
+)
 
 
 class Settings(BaseSettings):
@@ -27,6 +35,40 @@ class Settings(BaseSettings):
     n8n_webhook_base_url: str = "http://localhost:5678"
     ops_smoke_enabled: bool = False
 
+    openai_api_key: SecretStr = SecretStr("")
+    openai_model: str = "gpt-5.6-luna"
+    openai_input_cost_usd_per_million: Decimal = Decimal("1.00")
+    openai_output_cost_usd_per_million: Decimal = Decimal("6.00")
+    openai_web_search_cost_usd: Decimal = Decimal("0.01")
+    openai_usd_to_brl: Decimal = Decimal("5.10")
+    research_max_output_tokens: int = 6_000
+    research_max_web_search_calls: int = 4
+    research_min_quality_score: float = 85.0
+    research_min_confidence_score: float = 85.0
+
+    media_tts_model: str = "gpt-4o-mini-tts-2025-12-15"
+    media_tts_voice: str = "cedar"
+    media_tts_speed: float = 1.08
+    media_tts_instructions: str = ""
+    media_tts_cost_usd_per_million_characters: Decimal = Decimal("15.00")
+    media_tts_text_input_cost_usd_per_million: Decimal = Decimal("2.50")
+    media_tts_audio_output_cost_usd_per_million: Decimal = Decimal("64.00")
+    media_image_model: str = "gpt-image-2"
+    media_image_quality: str = "low"
+    media_image_text_input_cost_usd_per_million: Decimal = Decimal("5.00")
+    media_image_input_cost_usd_per_million: Decimal = Decimal("8.00")
+    media_image_output_cost_usd_per_million: Decimal = Decimal("30.00")
+    media_vision_model: str = "gpt-5.6-luna"
+    media_vision_input_cost_usd_per_million: Decimal = Decimal("1.00")
+    media_vision_output_cost_usd_per_million: Decimal = Decimal("6.00")
+    media_image_concurrency: int = 2
+    media_cache_retention_days: int = 30
+    media_similarity_distance: int = 3
+    media_usd_to_brl: Decimal = Decimal("5.10")
+    media_ffmpeg_path: str = "ffmpeg"
+    media_ffprobe_path: str = "ffprobe"
+    s3_auto_create_bucket: bool = True
+
     trend_rss_feeds: str = ""
     youtube_api_key: SecretStr = SecretStr("")
     google_trends_provider_url: str = ""
@@ -44,7 +86,8 @@ class Settings(BaseSettings):
     trend_weight_freshness: float = 0.10
 
     def rss_feed_urls(self) -> list[str]:
-        return [url.strip() for url in self.trend_rss_feeds.split(",") if url.strip()]
+        configured = [url.strip() for url in self.trend_rss_feeds.split(",") if url.strip()]
+        return configured or list(DEFAULT_BRAZILIAN_TECH_FEEDS)
 
 
 @lru_cache

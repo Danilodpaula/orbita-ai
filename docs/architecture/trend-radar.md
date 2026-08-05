@@ -32,7 +32,9 @@ uniqueness and outbox idempotency keys make retries safe.
 Configure collectors with runtime environment variables. Secrets must never be added to the
 repository or ClickUp.
 
-- `TREND_RSS_FEEDS`: comma-separated HTTPS feed URLs.
+- `TREND_RSS_FEEDS`: comma-separated HTTPS feed URLs. When unset, the worker uses verified
+  Brazilian feeds from Tecnoblog, Canaltech, Olhar Digital and Agência Brasil. Results are
+  balanced across feeds so one large source cannot consume the entire scan limit.
 - `YOUTUBE_API_KEY`: optional YouTube Data API credential.
 - `GOOGLE_TRENDS_PROVIDER_URL`: optional approved provider endpoint returning an `items` array.
 - `TREND_CACHE_TTL_SECONDS`: in-process provider cache and rate-limit window.
