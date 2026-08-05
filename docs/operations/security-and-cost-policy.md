@@ -18,7 +18,10 @@ This policy applies to the ORBITA AI MVP and the Sinal Futuro operation.
 - Monthly operating ceiling: **R$ 100** (approximately **US$ 19.50** at the configured rate).
 - Consumption alert: **R$ 60**, with a second operational alert at 80% of the provider limit.
 - Auto-reload stays disabled during MVP validation unless explicitly approved by the owner.
-- Paid calls require object-storage readiness and an acquired PostgreSQL processing lease first.
+- Automatic media rendering is disabled by default. Paid media requires an explicit approved
+  command, object-storage readiness, an acquired PostgreSQL lease and a budget reservation.
+- Media ceilings default to US$ 0.50 per video, US$ 2.00 per rolling 24 hours and one newly
+  generated image. Lower command ceilings always win over runtime configuration.
 - Retries after a provider success must reuse stable idempotency keys and must be investigated when
   the provider invoice differs from `usage_records`.
 - New paid providers, model-quality upgrades or expected monthly cost increases require an entry in
@@ -27,7 +30,8 @@ This policy applies to the ORBITA AI MVP and the Sinal Futuro operation.
 ## Provider policy
 
 - Default narration uses a licensed built-in provider voice and must not imitate a real person.
-- Every generated image and voiceover records provider, model, operation and estimated cost.
+- Every generated image and voiceover records provider, model, operation and estimated cost in
+  both USD and BRL. Failed commands retain their conservative reservation for 24 hours.
 - Source discovery may read public RSS feeds, but article content and media licenses must still be
   verified before reuse in a publication.
 - Publishing credentials are introduced only during the controlled publication phase.

@@ -169,7 +169,13 @@ class FFmpegRenderer:
                 "-t",
                 f"{target_duration:.3f}",
                 "-i",
-                "aevalsrc=0.025*(sin(2*PI*55*t)+0.55*sin(2*PI*82.41*t)+0.3*sin(2*PI*110*t)):s=48000",
+                (
+                    "aevalsrc=(0.012*sin(2*PI*65.41*t)"
+                    "+0.010*sin(2*PI*130.81*t)*(0.72+0.28*sin(2*PI*0.125*t))"
+                    "+0.008*sin(2*PI*164.81*t)*(0.70+0.30*sin(2*PI*0.1875*t))"
+                    "+0.007*sin(2*PI*196*t)*(0.68+0.32*sin(2*PI*0.25*t))"
+                    "+0.004*sin(2*PI*261.63*t)*(0.55+0.45*sin(2*PI*0.5*t))):s=48000"
+                ),
             ]
         )
         bed_index = audio_index + 1
@@ -200,9 +206,14 @@ class FFmpegRenderer:
         )
         filters.append(f"[sequence]{subtitle_filter}[vout]")
         tempo = source_duration / target_duration
-        filters.append(f"[{audio_index}:a]atempo={tempo:.6f},volume=1.0[voice]")
         filters.append(
-            f"[{bed_index}:a]lowpass=f=900,highpass=f=45,volume=0.13,"
+            f"[{audio_index}:a]atempo={tempo:.6f},highpass=f=75,"
+            "equalizer=f=2600:t=q:w=1.2:g=2.5,"
+            "acompressor=threshold=0.10:ratio=3:attack=8:release=80:makeup=1.5,"
+            "loudnorm=I=-16:TP=-1.5:LRA=7[voice]"
+        )
+        filters.append(
+            f"[{bed_index}:a]lowpass=f=2200,highpass=f=45,volume=0.22,"
             f"afade=t=in:st=0:d=1.2,afade=t=out:st={max(target_duration - 1.8, 0):.3f}:d=1.8[bed]"
         )
         filters.append("[voice][bed]amix=inputs=2:duration=first:normalize=0[aout]")

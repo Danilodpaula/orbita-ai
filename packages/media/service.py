@@ -20,7 +20,7 @@ from packages.media.catalog import (
 )
 from packages.media.provider import MediaProvider
 from packages.media.renderer import FFmpegRenderer
-from packages.media.repository import MediaRepository
+from packages.media.repository import MediaBudgetExceeded, MediaRepository
 from packages.media.schemas import (
     GeneratedMedia,
     GeneratedSceneVisual,
@@ -33,7 +33,11 @@ from packages.media.schemas import (
     StoredAsset,
 )
 from packages.media.storage import ObjectStorage
-from packages.media.subtitles import build_aligned_srt
+from packages.media.subtitles import (
+    aligned_scene_durations,
+    build_aligned_srt,
+    reconcile_script_words,
+)
 from packages.media.visual_identity import THEME, plan_scenes
 
 ONE_MILLION = Decimal(1_000_000)
@@ -41,6 +45,10 @@ MIN_VISUAL_QUALITY_SCORE = 85
 
 
 class MediaQualityError(RuntimeError):
+    pass
+
+
+class MediaApprovalRequired(ValueError):
     pass
 
 
@@ -66,6 +74,12 @@ class MediaService:
         image_concurrency: int = 2,
         cache_retention_days: int = 30,
         similarity_distance: int = 3,
+        daily_budget_usd: Decimal = Decimal("2.00"),
+        per_video_budget_usd: Decimal = Decimal("0.50"),
+        voice_reservation_usd: Decimal = Decimal("0.20"),
+        image_reservation_usd: Decimal = Decimal("0.25"),
+        inspection_reservation_usd: Decimal = Decimal("0.05"),
+        maximum_generated_images: int = 1,
     ) -> None:
         self._provider = provider
         self._repository = repository
@@ -85,6 +99,12 @@ class MediaService:
         self._image_concurrency = max(1, image_concurrency)
         self._cache_retention_days = max(1, cache_retention_days)
         self._similarity_distance = max(0, similarity_distance)
+        self._daily_budget_usd = daily_budget_usd
+        self._per_video_budget_usd = per_video_budget_usd
+        self._voice_reservation_usd = voice_reservation_usd
+        self._image_reservation_usd = image_reservation_usd
+        self._inspection_reservation_usd = inspection_reservation_usd
+        self._maximum_generated_images = max(0, min(maximum_generated_images, 1))
 
     def calculate_costs(self, script: str, generated: GeneratedMedia) -> MediaCosts:
         speech = generated.voiceover.usage
@@ -96,7 +116,8 @@ class MediaService:
         else:
             tts_usd = Decimal(len(script)) * self._tts_rate / ONE_MILLION
 
-        image_costs: list[tuple[int, Decimal]] = []
+        image_brl_costs: list[tuple[int, Decimal]] = []
+        image_usd_costs: list[tuple[int, Decimal]] = []
         image_usd = Decimal("0")
         for visual in generated.visuals:
             usage = visual.usage
@@ -106,12 +127,13 @@ class MediaService:
                 + Decimal(usage.image_output_tokens) * self._image_output_rate
             ) / ONE_MILLION
             image_usd += scene_usd
-            image_costs.append(
+            image_brl_costs.append(
                 (
                     visual.plan.position,
                     (scene_usd * self._usd_to_brl).quantize(Decimal("0.0001")),
                 )
             )
+            image_usd_costs.append((visual.plan.position, scene_usd.quantize(Decimal("0.000001"))))
 
         inspection = generated.inspection_usage
         inspection_usd = (
@@ -129,7 +151,8 @@ class MediaService:
             image_brl=image_brl,
             inspection_brl=inspection_brl,
             total_brl=tts_brl + image_brl + inspection_brl,
-            image_brl_by_position=tuple(image_costs),
+            image_brl_by_position=tuple(image_brl_costs),
+            image_usd_by_position=tuple(image_usd_costs),
         )
 
     async def _resolve_visuals(
@@ -138,11 +161,37 @@ class MediaService:
         plans: tuple[ScenePlan, ...],
         *,
         idempotency_key: str,
+        maximum_generated_images: int,
     ) -> tuple[GeneratedSceneVisual, ...]:
         cached = await self._repository.find_cached_visuals(
             tuple(plan.prompt_hash for plan in plans)
         )
         semaphore = asyncio.Semaphore(self._image_concurrency)
+        paid_positions = {
+            plan.position for plan in (plan for plan in plans if plan.prompt_hash not in cached)
+        }
+        paid_positions = set(sorted(paid_positions)[:maximum_generated_images])
+
+        def local_editorial_card(plan: ScenePlan, reason: str) -> GeneratedSceneVisual:
+            content = render_fallback_visual(plan)
+            local = inspect_image(content)
+            return GeneratedSceneVisual(
+                plan=plan,
+                content=content,
+                model="orbita-editorial-card-v2",
+                revised_prompt=None,
+                perceptual_hash=local.perceptual_hash,
+                inspection=SceneInspection(
+                    position=plan.position,
+                    approved=True,
+                    quality_score=88,
+                    contains_text_or_gibberish=False,
+                    contains_watermark_or_logo=False,
+                    contains_real_person_or_protected_character=False,
+                    caption_zone_clear=True,
+                    rejection_reasons=[reason],
+                ),
+            )
 
         async def resolve(plan: ScenePlan) -> GeneratedSceneVisual:
             cached_visual = cached.get(plan.prompt_hash)
@@ -179,6 +228,11 @@ class MediaService:
                             "error_type": type(exc).__name__,
                         },
                     )
+            if plan.position not in paid_positions:
+                return local_editorial_card(
+                    plan,
+                    "visual local aplicado pelo limite econômico",
+                )
             async with semaphore:
                 try:
                     visual = await self._provider.generate_visual(
@@ -194,25 +248,11 @@ class MediaService:
                             "error_type": type(exc).__name__,
                         },
                     )
-                    content = render_fallback_visual(plan)
-                    local = inspect_image(content)
-                    return GeneratedSceneVisual(
-                        plan=plan,
-                        content=content,
-                        model="orbita-fallback-v1",
-                        revised_prompt=None,
-                        perceptual_hash=local.perceptual_hash,
-                        inspection=SceneInspection(
-                            position=plan.position,
-                            approved=True,
-                            quality_score=88,
-                            contains_text_or_gibberish=False,
-                            contains_watermark_or_logo=False,
-                            contains_real_person_or_protected_character=False,
-                            caption_zone_clear=True,
-                            rejection_reasons=["fallback aplicado: falha do provedor visual"],
-                        ),
+                    failed = local_editorial_card(
+                        plan,
+                        "fallback aplicado: falha do provedor visual",
                     )
+                    return replace(failed, model="orbita-fallback-v1")
             local = inspect_image(visual.content)
             return replace(visual, perceptual_hash=local.perceptual_hash)
 
@@ -269,9 +309,18 @@ class MediaService:
             inspection = visual.inspection or inspections_by_position.get(visual.plan.position)
             if inspection is None:
                 raise MediaQualityError(f"scene {visual.plan.position} has no visual inspection")
-            too_similar = not visual.cache_hit and any(
-                perceptual_distance(visual.perceptual_hash, candidate) <= self._similarity_distance
-                for candidate in (*recent_hashes, *accepted_hashes)
+            paid_visual = visual.model not in {
+                "orbita-editorial-card-v2",
+                "orbita-fallback-v1",
+            }
+            too_similar = (
+                paid_visual
+                and not visual.cache_hit
+                and any(
+                    perceptual_distance(visual.perceptual_hash, candidate)
+                    <= self._similarity_distance
+                    for candidate in (*recent_hashes, *accepted_hashes)
+                )
             )
             quality_rejected = inspection.quality_score < MIN_VISUAL_QUALITY_SCORE
             if not inspection.approved or quality_rejected or too_similar:
@@ -416,11 +465,36 @@ class MediaService:
         self,
         command: MessageEnvelope[MediaRenderRequested],
     ) -> MediaPersistenceResult:
+        if not command.payload.paid_media_approved:
+            raise MediaApprovalRequired("paid media rendering requires explicit operator approval")
+        generated_image_limit = min(
+            command.payload.maximum_generated_images,
+            self._maximum_generated_images,
+        )
+        estimated_cost_usd = self._voice_reservation_usd + (
+            self._image_reservation_usd * generated_image_limit
+        )
+        if generated_image_limit:
+            estimated_cost_usd += self._inspection_reservation_usd
+        allowed_video_budget = min(
+            command.payload.maximum_provider_cost_usd,
+            self._per_video_budget_usd,
+        )
+        if estimated_cost_usd > allowed_video_budget:
+            raise MediaBudgetExceeded(
+                "estimated provider cost exceeds the approved per-video budget"
+            )
         context = await self._repository.acquire(command)
         if context is None:
             return MediaPersistenceResult(video_asset_id=None, duplicate_message=True)
         try:
             await self._storage.ensure_ready()
+            await self._repository.reserve_budget(
+                command,
+                context,
+                estimated_cost_usd=estimated_cost_usd,
+                daily_limit_usd=self._daily_budget_usd,
+            )
             plans = plan_scenes(context)
             voiceover = await self._provider.generate_voiceover(
                 context,
@@ -434,7 +508,7 @@ class MediaService:
                 video_path = directory / "video.mp4"
                 thumbnail_path = directory / "thumbnail.png"
                 audio_path.write_bytes(voiceover.content)
-                if self._tts_speed != 1.0:
+                if self._tts_speed != 1.0 and voiceover.model in {"tts-1", "tts-1-hd"}:
                     adjusted_audio_path = directory / "voiceover-adjusted.mp3"
                     await self._renderer.adjust_audio_tempo(
                         input_path=audio_path,
@@ -458,32 +532,41 @@ class MediaService:
                     max(source_duration, command.payload.minimum_duration_seconds),
                     command.payload.maximum_duration_seconds,
                 )
-                aligned_words = await self._provider.align_voiceover(
+                observed_words = await self._provider.align_voiceover(
                     audio_path.read_bytes(),
                     context.script,
                     idempotency_key=command.idempotency_key,
                 )
+                aligned_words = reconcile_script_words(context.script, observed_words)
+                time_scale = target_duration / source_duration
                 subtitle_bytes = build_aligned_srt(
                     aligned_words,
-                    time_scale=target_duration / source_duration,
+                    time_scale=time_scale,
                 ).encode("utf-8")
                 subtitle_path.write_bytes(subtitle_bytes)
                 visuals = await self._resolve_visuals(
                     context,
                     plans,
                     idempotency_key=command.idempotency_key,
+                    maximum_generated_images=generated_image_limit,
                 )
                 visuals, inspection_usage = await self._apply_visual_gates(
                     context,
                     visuals,
                     idempotency_key=f"{command.idempotency_key}:inspection",
+                    allow_retry=False,
                 )
                 generated = GeneratedMedia(
                     voiceover=voiceover,
                     visuals=visuals,
                     inspection_usage=inspection_usage,
                 )
-                scene_durations = self._scaled_scene_durations(plans, target_duration)
+                scene_durations = aligned_scene_durations(
+                    plans,
+                    aligned_words,
+                    target_duration=target_duration,
+                    time_scale=time_scale,
+                )
                 scene_paths: list[Path] = []
                 for visual in generated.visuals:
                     path = directory / f"scene-{visual.plan.position:02}.png"
@@ -634,7 +717,7 @@ class MediaService:
                         duration_seconds=round(probe.duration_seconds),
                         license_data={
                             "origin": "rendered-from-owned-assets",
-                            "soundtrack": "procedural-synthesis-orbita-v1",
+                            "soundtrack": "procedural-ambient-orbita-v2",
                         },
                         generation_data={
                             "provider": "ffmpeg",
@@ -643,7 +726,7 @@ class MediaService:
                             "templates": [plan.template.value for plan in plans],
                             "video_codec": probe.video_codec,
                             "audio_codec": probe.audio_codec,
-                            "soundtrack": "procedural-synthesis-orbita-v1",
+                            "soundtrack": "procedural-ambient-orbita-v2",
                             "media_message_id": str(command.message_id),
                         },
                     ),

@@ -21,6 +21,7 @@ from packages.domain.enums import MediaType
 from packages.media.catalog import inspect_image, perceptual_distance, render_fallback_visual
 from packages.media.provider import OpenAIMediaProvider
 from packages.media.renderer import RenderProbe
+from packages.media.repository import MediaBudgetExceeded
 from packages.media.schemas import (
     GeneratedSceneVisual,
     GeneratedVoiceover,
@@ -33,8 +34,14 @@ from packages.media.schemas import (
     SpeechUsage,
     TimedWord,
 )
-from packages.media.service import MediaQualityError, MediaService
-from packages.media.subtitles import build_aligned_srt, build_srt, caption_chunks
+from packages.media.service import MediaApprovalRequired, MediaQualityError, MediaService
+from packages.media.subtitles import (
+    aligned_scene_durations,
+    build_aligned_srt,
+    build_srt,
+    caption_chunks,
+    reconcile_script_words,
+)
 from packages.media.visual_identity import plan_scenes
 from packages.runtime.pipeline_coordinator import PipelineCoordinator
 
@@ -82,13 +89,14 @@ def media_command(context: MediaContext) -> MessageEnvelope[MediaRenderRequested
         payload=MediaRenderRequested(
             topic_id=context.topic_id,
             script_id=context.script_id,
+            paid_media_approved=True,
         ),
     )
 
 
 def test_subtitles_are_chunked_and_cover_the_full_duration() -> None:
     script = " ".join(f"palavra{index}" for index in range(18))
-    assert [len(chunk.split()) for chunk in caption_chunks(script)] == [5, 5, 5, 3]
+    assert [len(chunk.split()) for chunk in caption_chunks(script)] == [4, 4, 4, 4, 2]
     srt = build_srt(script, 65)
     assert "00:00:00,000 -->" in srt
     assert "00:01:05,000" in srt
@@ -101,8 +109,59 @@ def test_subtitles_are_chunked_and_cover_the_full_duration() -> None:
             TimedWord("por quê.", 1.52, 2.05),
         )
     )
-    assert "00:00:00,080 --> 00:00:00,990" in aligned
+    assert "00:00:00,040 --> 00:00:00,950" in aligned
     assert "Agora mudou." in aligned
+
+
+def test_transcription_timestamps_are_projected_onto_exact_script_text() -> None:
+    script = "A Enter vale US$ 1,2 bilhão. ChatGPT não é o produto."
+    observed = (
+        TimedWord("A", 0.0, 0.1),
+        TimedWord("Enter", 0.12, 0.40),
+        TimedWord("vale", 0.42, 0.62),
+        TimedWord("US", 0.64, 0.78),
+        TimedWord("1", 0.80, 0.92),
+        TimedWord("2", 0.94, 1.05),
+        TimedWord("bilhão", 1.08, 1.42),
+        TimedWord("chat", 1.60, 1.82),
+        TimedWord("GPT", 1.82, 2.02),
+        TimedWord("não", 2.05, 2.22),
+        TimedWord("é", 2.24, 2.30),
+        TimedWord("o", 2.32, 2.38),
+        TimedWord("produto", 2.40, 2.72),
+    )
+
+    reconciled = reconcile_script_words(script, observed)
+    srt = build_aligned_srt(reconciled)
+
+    assert [word.text for word in reconciled] == script.split()
+    assert "US$ 1,2 bilhão." in srt
+    assert "ChatGPT não é" in srt
+    blocks = srt.strip().split("\n\n")
+    previous_end = "00:00:00,000"
+    for block in blocks:
+        timing = block.splitlines()[1]
+        start, end = timing.split(" --> ")
+        assert start >= previous_end
+        previous_end = end
+
+
+def test_scene_durations_follow_aligned_narration_boundaries() -> None:
+    plans = plan_scenes(media_context())
+    tokens = [word for plan in plans for word in plan.narration.split()]
+    words = tuple(
+        TimedWord(token, index * 0.45, (index + 1) * 0.45) for index, token in enumerate(tokens)
+    )
+
+    durations = aligned_scene_durations(
+        plans,
+        words,
+        target_duration=len(tokens) * 0.45,
+    )
+
+    assert len(durations) == len(plans)
+    assert durations[0] == pytest.approx(8 * 0.45)
+    assert sum(durations) == pytest.approx(len(tokens) * 0.45)
 
 
 def test_visual_planner_creates_varied_safe_scene_templates() -> None:
@@ -316,6 +375,7 @@ class FakeRepository:
         self.persisted_assets = ()
         self.costs = None
         self.released = False
+        self.reservations: list[Decimal] = []
 
     async def acquire(self, command: object) -> MediaContext:
         return self.context
@@ -328,6 +388,16 @@ class FakeRepository:
 
     async def recent_visual_fingerprints(self):
         return ()
+
+    async def reserve_budget(
+        self,
+        command,
+        context,
+        *,
+        estimated_cost_usd: Decimal,
+        daily_limit_usd: Decimal,
+    ) -> None:
+        self.reservations.append(estimated_cost_usd)
 
     async def persist(self, command, context, generated, assets, costs):
         self.persisted_assets = assets
@@ -424,6 +494,7 @@ class FakeRenderer:
         self.adjusted_tempo: float | None = None
         self.scene_count = 0
         self.source_duration = source_duration
+        self.scene_durations: tuple[float, ...] = ()
 
     async def adjust_audio_tempo(self, **kwargs: object) -> None:
         self.adjusted_tempo = float(kwargs["tempo"])
@@ -438,6 +509,7 @@ class FakeRenderer:
         scene_paths = kwargs["scene_paths"]
         assert isinstance(scene_paths, tuple)
         self.scene_count = len(scene_paths)
+        self.scene_durations = kwargs["scene_durations"]  # type: ignore[assignment]
         output_path = kwargs["output_path"]
         assert isinstance(output_path, Path)
         output_path.write_bytes(b"rendered-video")
@@ -463,6 +535,7 @@ def build_service(
     provider_instance: FakeProvider | None = None,
     storage: FakeStorage | None = None,
     renderer: FakeRenderer | None = None,
+    per_video_budget_usd: Decimal = Decimal("0.50"),
 ):
     repository = FakeRepository(context)
     provider_instance = provider_instance or FakeProvider()
@@ -486,8 +559,9 @@ def build_service(
         inspection_input_cost_usd_per_million=Decimal("1"),
         inspection_output_cost_usd_per_million=Decimal("6"),
         usd_to_brl=Decimal("5.10"),
-        tts_speed=1.16,
+        tts_speed=1.0,
         similarity_distance=-1,
+        per_video_budget_usd=per_video_budget_usd,
     )
     return service, repository, provider_instance, storage, renderer
 
@@ -501,7 +575,8 @@ async def test_media_service_renders_multiscene_package_with_thumbnail() -> None
 
     assert result.video_asset_id == context.video_asset_id
     assert renderer.scene_count == 14
-    assert renderer.adjusted_tempo == 1.16
+    assert renderer.adjusted_tempo is None
+    assert repository.reservations == [Decimal("0.50")]
     assert len(repository.persisted_assets) == 18
     assert len(storage.uploads) == 18
     assert {asset.media_type for asset in repository.persisted_assets} == set(MediaType)
@@ -512,12 +587,12 @@ async def test_media_service_renders_multiscene_package_with_thumbnail() -> None
         asset for asset in repository.persisted_assets if asset.media_type == MediaType.VIDEO
     )
     assert video.duration_seconds == 58
-    assert video.generation_data["soundtrack"] == "procedural-synthesis-orbita-v1"
+    assert video.generation_data["soundtrack"] == "procedural-ambient-orbita-v2"
     assert repository.costs.total_brl > 0
 
 
 @pytest.mark.asyncio
-async def test_media_service_rejects_package_dominated_by_visual_fallbacks() -> None:
+async def test_media_service_keeps_provider_failure_inside_single_image_budget() -> None:
     class FailingImageProvider(FakeProvider):
         async def generate_visual(self, context, plan, *, idempotency_key: str):
             raise ConnectionError("image provider unavailable")
@@ -531,15 +606,18 @@ async def test_media_service_rejects_package_dominated_by_visual_fallbacks() -> 
         provider_instance=FailingImageProvider(),
     )
 
-    with pytest.raises(MediaQualityError, match="fallbacks exceed the limit"):
-        await service.render(media_command(context))
+    await service.render(media_command(context))
 
-    assert renderer.scene_count == 0
-    assert repository.persisted_assets == ()
+    assert renderer.scene_count == 14
+    images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
+    assert sum(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images) == 1
+    assert (
+        sum(asset.generation_data["model"] == "orbita-editorial-card-v2" for asset in images) == 13
+    )
 
 
 @pytest.mark.asyncio
-async def test_media_service_regenerates_only_visuals_rejected_by_quality_gate() -> None:
+async def test_media_service_does_not_retry_rejected_visual_beyond_budget() -> None:
     class RetryingInspectionProvider(FakeProvider):
         def __init__(self) -> None:
             super().__init__()
@@ -547,7 +625,7 @@ async def test_media_service_regenerates_only_visuals_rejected_by_quality_gate()
 
         async def inspect_visuals(self, visuals, *, idempotency_key: str):
             self.inspection_calls += 1
-            rejected = {1, 2, 3} if self.inspection_calls == 1 else set()
+            rejected = {1}
             return (
                 tuple(
                     SceneInspection(
@@ -576,11 +654,46 @@ async def test_media_service_regenerates_only_visuals_rejected_by_quality_gate()
 
     await service.render(media_command(context))
 
-    assert provider.visual_calls == 17
-    assert provider.inspection_calls == 2
+    assert provider.visual_calls == 1
+    assert provider.inspection_calls == 1
     assert renderer.scene_count == 14
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
-    assert all(asset.generation_data["model"] == "gpt-image-2" for asset in images)
+    assert sum(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images) == 1
+
+
+@pytest.mark.asyncio
+async def test_media_service_requires_explicit_paid_approval_before_acquiring() -> None:
+    context = media_context()
+    service, repository, provider, _, _ = build_service(context)
+    unapproved = media_command(context).model_copy(
+        update={
+            "payload": MediaRenderRequested(
+                topic_id=context.topic_id,
+                script_id=context.script_id,
+            )
+        }
+    )
+
+    with pytest.raises(MediaApprovalRequired):
+        await service.render(unapproved)
+
+    assert provider.called is False
+    assert repository.reservations == []
+
+
+@pytest.mark.asyncio
+async def test_media_service_blocks_estimate_above_runtime_budget() -> None:
+    context = media_context()
+    service, repository, provider, _, _ = build_service(
+        context,
+        per_video_budget_usd=Decimal("0.49"),
+    )
+
+    with pytest.raises(MediaBudgetExceeded):
+        await service.render(media_command(context))
+
+    assert provider.called is False
+    assert repository.reservations == []
 
 
 @pytest.mark.asyncio
@@ -689,6 +802,7 @@ async def test_pipeline_coordinator_persists_media_command_and_processed_marker(
         lambda: session,  # type: ignore[arg-type]
         SimpleNamespace(),  # type: ignore[arg-type]
         SimpleNamespace(info=lambda *args, **kwargs: None),  # type: ignore[arg-type]
+        automatic_media_enabled=True,
     )
     event = MessageEnvelope[ScriptReady](
         message_type=MessageType.SCRIPT_READY,
@@ -706,4 +820,29 @@ async def test_pipeline_coordinator_persists_media_command_and_processed_marker(
     assert outbox.message_type == MessageType.MEDIA_RENDER_REQUESTED
     command = MessageEnvelope[MediaRenderRequested].model_validate(outbox.payload)
     assert command.payload.script_id == event.payload.script_id
+    assert command.payload.paid_media_approved is True
     assert processed.message_id == event.message_id
+
+
+@pytest.mark.asyncio
+async def test_pipeline_coordinator_does_not_queue_paid_media_by_default() -> None:
+    session = FakeSession()
+    coordinator = PipelineCoordinator(
+        lambda: session,  # type: ignore[arg-type]
+        SimpleNamespace(),  # type: ignore[arg-type]
+        SimpleNamespace(info=lambda *args, **kwargs: None),  # type: ignore[arg-type]
+    )
+    event = MessageEnvelope[ScriptReady](
+        message_type=MessageType.SCRIPT_READY,
+        producer="research-agent",
+        idempotency_key="script-ready:manual-media",
+        payload=ScriptReady(
+            topic_id=uuid.uuid4(),
+            script_id=uuid.uuid4(),
+            quality_score=92,
+        ),
+    )
+
+    assert await coordinator.coordinate_script(event) is False
+    assert not any(isinstance(value, OutboxMessage) for value in session.added)
+    assert any(isinstance(value, ProcessedMessage) for value in session.added)

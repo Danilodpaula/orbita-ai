@@ -180,6 +180,7 @@ class MediaCosts:
     inspection_brl: Decimal
     total_brl: Decimal
     image_brl_by_position: tuple[tuple[int, Decimal], ...] = ()
+    image_usd_by_position: tuple[tuple[int, Decimal], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import re
+import unicodedata
+from difflib import SequenceMatcher
 
-from packages.media.schemas import TimedWord
+from packages.media.schemas import ScenePlan, TimedWord
 
-MAX_WORDS_PER_CAPTION = 5
+MAX_WORDS_PER_CAPTION = 4
 MAX_CAPTION_SECONDS = 1.8
 
 
@@ -48,22 +50,152 @@ def build_aligned_srt(words: tuple[TimedWord, ...], *, time_scale: float = 1.0) 
         raise ValueError("aligned words cannot be empty")
     if time_scale <= 0:
         raise ValueError("caption time scale must be positive")
-    groups: list[list[TimedWord]] = []
-    current: list[TimedWord] = []
+    sentences: list[list[TimedWord]] = []
+    sentence_words: list[TimedWord] = []
     for word in words:
-        current.append(word)
-        elapsed = word.end_seconds - current[0].start_seconds
+        sentence_words.append(word)
         sentence_end = bool(re.search(r"[.!?…]$", word.text))
-        if len(current) >= MAX_WORDS_PER_CAPTION or elapsed >= MAX_CAPTION_SECONDS or sentence_end:
-            groups.append(current)
-            current = []
-    if current:
-        groups.append(current)
+        if sentence_end:
+            sentences.append(sentence_words)
+            sentence_words = []
+    if sentence_words:
+        sentences.append(sentence_words)
+
+    groups: list[list[TimedWord]] = []
+    for sentence in sentences:
+        chunk_count = max(1, (len(sentence) + MAX_WORDS_PER_CAPTION - 1) // MAX_WORDS_PER_CAPTION)
+        base_size, remainder = divmod(len(sentence), chunk_count)
+        cursor = 0
+        for chunk_index in range(chunk_count):
+            size = base_size + int(chunk_index < remainder)
+            group = sentence[cursor : cursor + size]
+            cursor += size
+            if (
+                group
+                and group[-1].end_seconds - group[0].start_seconds > MAX_CAPTION_SECONDS
+                and len(group) > 2
+            ):
+                split = len(group) // 2
+                groups.extend((group[:split], group[split:]))
+            else:
+                groups.append(group)
+
+    timings = [
+        [
+            max((group[0].start_seconds - 0.08) * time_scale, 0.0),
+            max((group[-1].end_seconds + 0.04) * time_scale, 0.0),
+        ]
+        for group in groups
+    ]
+    for index in range(1, len(timings)):
+        previous_timing = timings[index - 1]
+        current_timing = timings[index]
+        if current_timing[0] < previous_timing[1]:
+            boundary = (current_timing[0] + previous_timing[1]) / 2
+            previous_timing[1] = max(boundary - 0.001, previous_timing[0] + 0.18)
+            current_timing[0] = max(boundary, previous_timing[1] + 0.001)
 
     blocks: list[str] = []
-    for index, group in enumerate(groups, start=1):
-        start = max((group[0].start_seconds - 0.04) * time_scale, 0.0)
-        end = max((group[-1].end_seconds + 0.08) * time_scale, start + 0.25)
+    for index, (group, timing) in enumerate(zip(groups, timings, strict=True), start=1):
+        start = timing[0]
+        end = max(timing[1], start + 0.18)
         text = " ".join(word.text.strip() for word in group).strip()
         blocks.append(f"{index}\n{_timestamp(start)} --> {_timestamp(end)}\n{text}\n")
     return "\n".join(blocks)
+
+
+def _spoken_key(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value.casefold())
+    without_marks = "".join(
+        character for character in normalized if not unicodedata.combining(character)
+    )
+    return "".join(re.findall(r"[a-z0-9]+", without_marks))
+
+
+def reconcile_script_words(
+    script: str,
+    observed: tuple[TimedWord, ...],
+) -> tuple[TimedWord, ...]:
+    """Project observed timestamps onto the exact approved script tokens."""
+    script_tokens = re.findall(r"\S+", script.strip())
+    if not script_tokens or not observed:
+        raise ValueError("script and observed words are required for reconciliation")
+    script_keys = [_spoken_key(token) for token in script_tokens]
+    observed_keys = [_spoken_key(word.text) for word in observed]
+    script_stream = "".join(script_keys)
+    observed_stream = "".join(observed_keys)
+    if not script_stream or not observed_stream:
+        raise ValueError("spoken word normalization produced an empty timeline")
+
+    observed_character_owner = [
+        word_index for word_index, key in enumerate(observed_keys) for _ in key
+    ]
+    script_character_owner = [
+        token_index for token_index, key in enumerate(script_keys) for _ in key
+    ]
+    matched_observed_words: list[list[int]] = [[] for _ in script_tokens]
+    matcher = SequenceMatcher(None, script_stream, observed_stream, autojunk=False)
+    for block in matcher.get_matching_blocks():
+        for offset in range(block.size):
+            script_owner = script_character_owner[block.a + offset]
+            observed_owner = observed_character_owner[block.b + offset]
+            matched_observed_words[script_owner].append(observed_owner)
+
+    matched_characters = sum(block.size for block in matcher.get_matching_blocks())
+    if matched_characters / max(len(script_stream), 1) < 0.9:
+        raise ValueError("voice transcription differs too much from the approved script")
+
+    reconciled: list[TimedWord | None] = []
+    for token, owners in zip(script_tokens, matched_observed_words, strict=True):
+        if owners:
+            first = observed[min(owners)]
+            last = observed[max(owners)]
+            reconciled.append(TimedWord(token, first.start_seconds, last.end_seconds))
+        else:
+            reconciled.append(None)
+
+    index = 0
+    while index < len(reconciled):
+        if reconciled[index] is not None:
+            index += 1
+            continue
+        start = index
+        while index < len(reconciled) and reconciled[index] is None:
+            index += 1
+        end = index
+        previous_word = reconciled[start - 1] if start > 0 else None
+        next_word = reconciled[end] if end < len(reconciled) else None
+        previous_end = previous_word.end_seconds if previous_word else observed[0].start_seconds
+        next_start = next_word.start_seconds if next_word else observed[-1].end_seconds
+        step = max((next_start - previous_end) / (end - start), 0.04)
+        for missing_index in range(start, end):
+            offset = missing_index - start
+            reconciled[missing_index] = TimedWord(
+                script_tokens[missing_index],
+                previous_end + offset * step,
+                previous_end + (offset + 0.82) * step,
+            )
+    return tuple(word for word in reconciled if word is not None)
+
+
+def aligned_scene_durations(
+    plans: tuple[ScenePlan, ...],
+    words: tuple[TimedWord, ...],
+    *,
+    target_duration: float,
+    time_scale: float = 1.0,
+) -> tuple[float, ...]:
+    expected_words = sum(len(re.findall(r"\S+", plan.narration)) for plan in plans)
+    if expected_words != len(words):
+        raise ValueError("scene narration and aligned script word counts differ")
+    boundaries = [0.0]
+    cursor = 0
+    for plan in plans[:-1]:
+        cursor += len(re.findall(r"\S+", plan.narration))
+        boundaries.append(min(words[cursor - 1].end_seconds * time_scale, target_duration))
+    boundaries.append(target_duration)
+    durations = tuple(
+        max(boundaries[index + 1] - boundaries[index], 0.2) for index in range(len(plans))
+    )
+    adjustment = target_duration - sum(durations)
+    return (*durations[:-1], durations[-1] + adjustment)

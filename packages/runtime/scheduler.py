@@ -24,7 +24,12 @@ async def serve() -> None:
     client = redis_client()
     session_factory = database_session_factory()
     relay = OutboxRelay(session_factory, client)
-    coordinator = PipelineCoordinator(session_factory, client, logger)
+    coordinator = PipelineCoordinator(
+        session_factory,
+        client,
+        logger,
+        automatic_media_enabled=settings.media_automatic_render_enabled,
+    )
     coordinator_task = asyncio.create_task(coordinator.serve(stop_event))
     logger.info("service_started")
     try:

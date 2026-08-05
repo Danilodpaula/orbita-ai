@@ -18,3 +18,13 @@ def test_brazilian_feeds_are_enabled_when_no_override_is_configured() -> None:
     assert {"tecnoblog.net", "canaltech.com.br", "olhardigital.com.br"} <= {
         url.split("/", 3)[2] for url in settings.rss_feed_urls()
     }
+
+
+def test_media_spending_is_manual_and_bounded_by_default() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.media_automatic_render_enabled is False
+    assert str(settings.media_per_video_budget_usd) == "0.50"
+    assert str(settings.media_daily_budget_usd) == "2.00"
+    assert settings.media_max_generated_images == 1
+    assert settings.media_tts_speed == 1.0

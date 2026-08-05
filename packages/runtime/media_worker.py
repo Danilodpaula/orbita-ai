@@ -93,6 +93,12 @@ def build_service(settings: Settings, client: AsyncOpenAI, logger: Any) -> Media
         image_concurrency=settings.media_image_concurrency,
         cache_retention_days=settings.media_cache_retention_days,
         similarity_distance=settings.media_similarity_distance,
+        daily_budget_usd=settings.media_daily_budget_usd,
+        per_video_budget_usd=settings.media_per_video_budget_usd,
+        voice_reservation_usd=settings.media_voice_reservation_usd,
+        image_reservation_usd=settings.media_image_reservation_usd,
+        inspection_reservation_usd=settings.media_inspection_reservation_usd,
+        maximum_generated_images=settings.media_max_generated_images,
     )
 
 

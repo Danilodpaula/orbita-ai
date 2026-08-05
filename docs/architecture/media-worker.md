@@ -6,28 +6,32 @@ generate bounded assets.
 
 ## Flow
 
-1. The pipeline coordinator consumes `script.ready` and atomically stores one idempotent
-   `media.render.requested` command and its `processed_messages` marker.
-2. The media worker acquires a PostgreSQL processing lease and verifies object storage before
-   making paid calls.
+1. The pipeline coordinator consumes `script.ready` and records its `processed_messages` marker.
+   Automatic paid rendering is disabled by default. An operator queues `media.render.requested`
+   through `POST /commands/media-render` with explicit approval, a per-video ceiling and at most
+   one newly generated image.
+2. The media worker validates approval, acquires a PostgreSQL processing lease, verifies object
+   storage and atomically reserves budget before making any paid call. The default ceilings are
+   US$ 0.50 per video and US$ 2.00 in rolling 24-hour reservations.
 3. The approved script is expanded into 14–18 scene plans. Template selection is deterministic
    and uses the opener, context, list, comparison, data, timeline, map and conclusion families.
-4. Each plan is resolved from the reusable visual catalog or generated as a portrait editorial
-   image. Paid image calls have bounded concurrency.
+4. Each plan is resolved from the reusable visual catalog. At most one missing hero image is
+   generated; remaining gaps use deterministic local editorial cards at zero provider cost.
 5. Local image validation checks decoding, minimum dimensions, aspect ratio and caption-zone
    contrast. A single batched model inspection then checks unwanted text, gibberish, logos,
    watermarks, recognizable people, protected characters and content safety.
-6. Rejected, duplicate, malformed or unavailable generated images are replaced with a branded
-   procedural graphic. A provider or inspection outage therefore degrades quality safely
-   instead of publishing an unchecked asset or failing the whole render.
+6. Rejected, duplicate, malformed or unavailable generated images are replaced locally and are
+   never regenerated automatically, so a quality retry cannot exceed the approved image count.
 7. A Portuguese voiceover is generated before paid visual calls so an audio failure cannot
    duplicate an entire scene batch. Its returned transcript must preserve the approved script
-   exactly. Long narration receives a five-minute request budget, and the approved Cedar
-   treatment receives a deterministic 1.16 tempo adjustment. Audio outside the safe 0.75–1.25
+   exactly. Long narration receives a five-minute request budget. Post-generation speed defaults
+   to 1.0 to preserve expression. Audio outside the safe 0.75–1.25
    timeline-adjustment range is rejected before any scene generation.
-8. Whisper word timestamps align short Montserrat captions to the adjusted voice before visual
-   calls. FFmpeg creates a 1080x1920 H.264/AAC timeline with fast cuts, scene-aware camera motion,
-   a high-motion opening, a low-volume procedural music bed and a separate thumbnail. Caption
+8. Whisper supplies timing only. Those timestamps are projected onto the exact approved script,
+   restoring punctuation, spelling and numbers. Scene cuts use the same reconciled word timeline,
+   so each visual starts with its matching narration. FFmpeg creates a 1080x1920 H.264/AAC
+   timeline with scene-aware camera motion, voice presence processing, an original local ambient
+   music bed and a separate thumbnail. Caption
    margins are expressed in ASS play-resolution units so the platform safe zone remains visible.
 9. Scene images, voiceover, subtitles, thumbnail and video are uploaded under stable keys.
    Asset rows, usage records, cost, `media.ready` and the processed command commit atomically;
@@ -42,17 +46,23 @@ command.
 - `MEDIA_TTS_MODEL`: the production default is the pinned speech-endpoint snapshot
   `gpt-4o-mini-tts-2025-12-15`. This route accepts the approved Cedar voice and style
   instructions while preserving the supplied script as direct TTS input.
-- `MEDIA_TTS_VOICE` and `MEDIA_TTS_SPEED`: default to the approved `cedar` and `1.16`.
+- `MEDIA_TTS_VOICE` and `MEDIA_TTS_SPEED`: default to `cedar` and `1.0`.
 - `MEDIA_TTS_INSTRUCTIONS`: runtime Sinal Futuro voice direction.
 - `MEDIA_IMAGE_MODEL` and `MEDIA_IMAGE_QUALITY`: portrait scene generation settings.
 - `MEDIA_VISION_MODEL`: batched visual-policy inspection.
 - `MEDIA_IMAGE_CONCURRENCY`: upper bound on concurrent paid image calls.
 - `MEDIA_VISUAL_CACHE_RETENTION_DAYS`: reusable-catalog window.
 - `MEDIA_VISUAL_SIMILARITY_DISTANCE`: perceptual-hash duplicate threshold.
+- `MEDIA_AUTOMATIC_RENDER_ENABLED`: defaults to `false`; enabling it is an owner-level spending
+  approval.
+- `MEDIA_DAILY_BUDGET_USD`, `MEDIA_PER_VIDEO_BUDGET_USD` and reservation settings: hard preflight
+  ceilings evaluated before provider calls.
+- `MEDIA_MAX_GENERATED_IMAGES`: hard upper bound of one new image per video.
 - `MEDIA_*_COST_*` and `MEDIA_USD_TO_BRL`: operational accounting rates.
 
-Every provider operation has a separate `usage_records` entry. Image cost is also retained by
-scene position so an operator can identify expensive assets. Actual provider billing and the
+Every approved command first creates a conservative `media_budget_reservation` usage row. Every
+provider operation has a separate `usage_records` entry, including image cost in USD and BRL by
+scene position. Actual provider billing and the
 OpenAI project hard limit remain authoritative.
 
 ## Storage and rendering
@@ -78,7 +88,8 @@ automatically evicted from reuse queries. See
 
 A successful production smoke requires:
 
-- 14–18 ready scene assets plus voice, word-aligned subtitle, thumbnail and video checksums;
+- 14–18 ready scene assets plus voice, exact-script word-aligned subtitle, thumbnail and video
+  checksums;
 - origin, license, prompt hash, perceptual hash, theme and inspection evidence per image;
 - a decodable 1080x1920 H.264/AAC video between the command duration bounds;
 - a thumbnail, changing scenes, captions and an audible but subordinate music bed;

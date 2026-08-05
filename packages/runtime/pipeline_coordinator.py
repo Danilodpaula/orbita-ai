@@ -36,10 +36,13 @@ class PipelineCoordinator:
         session_factory: async_sessionmaker[AsyncSession],
         redis: Redis,
         logger: logging.Logger | logging.LoggerAdapter[logging.Logger],
+        *,
+        automatic_media_enabled: bool = False,
     ) -> None:
         self._session_factory = session_factory
         self._redis = redis
         self._logger = logger
+        self._automatic_media_enabled = automatic_media_enabled
         self._consumer_name = os.getenv("HOSTNAME", CONSUMER_NAME)
 
     async def ensure_group(self) -> None:
@@ -98,6 +101,9 @@ class PipelineCoordinator:
             )
             if processed is not None:
                 return False
+            session.add(ProcessedMessage(message_id=event.message_id, consumer=CONSUMER_NAME))
+            if not self._automatic_media_enabled:
+                return False
             command = MessageEnvelope[MediaRenderRequested](
                 message_type=MessageType.MEDIA_RENDER_REQUESTED,
                 producer=CONSUMER_NAME,
@@ -108,6 +114,7 @@ class PipelineCoordinator:
                 payload=MediaRenderRequested(
                     topic_id=event.payload.topic_id,
                     script_id=event.payload.script_id,
+                    paid_media_approved=True,
                 ),
             )
             session.add(
@@ -119,7 +126,6 @@ class PipelineCoordinator:
                     correlation_id=command.correlation_id,
                 )
             )
-            session.add(ProcessedMessage(message_id=event.message_id, consumer=CONSUMER_NAME))
             return True
 
     async def handle(self, stream_id: str, fields: Mapping[str, object]) -> None:

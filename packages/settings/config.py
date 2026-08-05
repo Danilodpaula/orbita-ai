@@ -48,7 +48,7 @@ class Settings(BaseSettings):
 
     media_tts_model: str = "gpt-4o-mini-tts-2025-12-15"
     media_tts_voice: str = "cedar"
-    media_tts_speed: float = 1.16
+    media_tts_speed: float = 1.0
     media_tts_instructions: str = ""
     media_tts_cost_usd_per_million_characters: Decimal = Decimal("15.00")
     media_tts_text_input_cost_usd_per_million: Decimal = Decimal("2.50")
@@ -65,6 +65,13 @@ class Settings(BaseSettings):
     media_cache_retention_days: int = 30
     media_similarity_distance: int = 3
     media_usd_to_brl: Decimal = Decimal("5.10")
+    media_automatic_render_enabled: bool = False
+    media_daily_budget_usd: Decimal = Decimal("2.00")
+    media_per_video_budget_usd: Decimal = Decimal("0.50")
+    media_voice_reservation_usd: Decimal = Decimal("0.20")
+    media_image_reservation_usd: Decimal = Decimal("0.25")
+    media_inspection_reservation_usd: Decimal = Decimal("0.05")
+    media_max_generated_images: int = 1
     media_ffmpeg_path: str = "ffmpeg"
     media_ffprobe_path: str = "ffprobe"
     s3_auto_create_bucket: bool = True

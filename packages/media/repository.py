@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
-from sqlalchemy import select
+from sqlalchemy import Numeric, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from packages.contracts.messages import (
@@ -73,6 +73,10 @@ def _publication_title(gate_result: dict[str, Any]) -> str:
 
 
 class MediaInProgressError(RuntimeError):
+    pass
+
+
+class MediaBudgetExceeded(ValueError):
     pass
 
 
@@ -212,6 +216,66 @@ class MediaRepository:
             )
         return cached
 
+    async def reserve_budget(
+        self,
+        command: MessageEnvelope[MediaRenderRequested],
+        context: MediaContext,
+        *,
+        estimated_cost_usd: Decimal,
+        daily_limit_usd: Decimal,
+    ) -> None:
+        async with self._session_factory() as session, session.begin():
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('orbita-media-budget'))")
+            )
+            message_id = str(command.message_id)
+            existing = await session.scalar(
+                select(UsageRecord.id).where(
+                    UsageRecord.operation == "media_budget_reservation",
+                    UsageRecord.extra_data["message_id"].as_string() == message_id,
+                )
+            )
+            if existing is not None:
+                return
+            since = datetime.now(UTC) - timedelta(hours=24)
+            reserved = await session.scalar(
+                select(
+                    func.coalesce(
+                        func.sum(
+                            UsageRecord.extra_data["estimated_cost_usd"]
+                            .as_string()
+                            .cast(Numeric(10, 4))
+                        ),
+                        0,
+                    )
+                ).where(
+                    UsageRecord.operation == "media_budget_reservation",
+                    UsageRecord.occurred_at >= since,
+                )
+            )
+            reserved_usd = Decimal(str(reserved or 0))
+            if reserved_usd + estimated_cost_usd > daily_limit_usd:
+                raise MediaBudgetExceeded(
+                    "daily media budget would be exceeded before provider calls"
+                )
+            session.add(
+                UsageRecord(
+                    id=uuid.uuid4(),
+                    topic_id=context.topic_id,
+                    provider="budget",
+                    operation="media_budget_reservation",
+                    quantity=estimated_cost_usd,
+                    unit="usd_reserved",
+                    cost_brl=Decimal("0"),
+                    occurred_at=datetime.now(UTC),
+                    extra_data={
+                        "message_id": message_id,
+                        "estimated_cost_usd": str(estimated_cost_usd),
+                        "daily_limit_usd": str(daily_limit_usd),
+                    },
+                )
+            )
+
     async def recent_visual_fingerprints(self, *, limit: int = 300) -> tuple[str, ...]:
         async with self._session_factory() as session:
             assets = list(
@@ -331,6 +395,7 @@ class MediaRepository:
                 ]
             )
             image_costs = dict(costs.image_brl_by_position)
+            image_usd_costs = dict(costs.image_usd_by_position)
             for visual in generated.visuals:
                 session.add(
                     UsageRecord(
@@ -356,6 +421,9 @@ class MediaRepository:
                             "text_input_tokens": visual.usage.text_input_tokens,
                             "image_input_tokens": visual.usage.image_input_tokens,
                             "image_output_tokens": visual.usage.image_output_tokens,
+                            "cost_usd": str(
+                                image_usd_costs.get(visual.plan.position, Decimal("0"))
+                            ),
                         },
                     )
                 )
