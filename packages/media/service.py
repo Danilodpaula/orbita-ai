@@ -735,7 +735,7 @@ class MediaService:
                         duration_seconds=round(probe.duration_seconds),
                         license_data={
                             "origin": "rendered-from-owned-assets",
-                            "soundtrack": "procedural-ambient-orbita-v2",
+                            "soundtrack": "procedural-rhythmic-orbita-v3",
                         },
                         generation_data={
                             "provider": "ffmpeg",
@@ -744,7 +744,7 @@ class MediaService:
                             "templates": [plan.template.value for plan in plans],
                             "video_codec": probe.video_codec,
                             "audio_codec": probe.audio_codec,
-                            "soundtrack": "procedural-ambient-orbita-v2",
+                            "soundtrack": "procedural-rhythmic-orbita-v3",
                             "media_message_id": str(command.message_id),
                         },
                     ),

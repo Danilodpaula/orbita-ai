@@ -12,8 +12,8 @@ The `sinal-futuro-v3` theme is the canonical vertical-video identity:
 - fast cuts and assertive template-specific pan/zoom motion;
 - a visually assertive opener in the first three seconds.
 
-The planner supports opener, context, list, comparison, data/graph, timeline, map and
-conclusion structures across 14–18 scenes. It rotates five art-direction families: halftone
+The research plan supports 14–18 evidence-linked beats; the renderer compacts them into twelve
+opener, context, list, comparison, data/graph, timeline, map and conclusion scenes. It rotates five art-direction families: halftone
 editorial print, textile relief, macro material photography, archival collage and luminous
 landscape. Each uses a limited palette, tactile texture, negative space and one focal point.
 Generic AI clichés such as humanoid robots, glowing brains, neon circuits, holograms, floating
@@ -54,10 +54,10 @@ retention operation and must not be coupled to routine cache eviction.
 ## Failure behavior
 
 - Corrupt, undersized or wrongly shaped images are rejected locally.
-- Policy failures or high visual similarity use the matching branded procedural component.
-- Image-provider failure uses a local component for only the affected scene. At most one fallback
-  per seven scenes is allowed; a package above that limit fails instead of publishing a visually
-  degraded video.
+- Policy failures or high visual similarity use the matching text-free procedural illustration.
+- Image-provider failure uses a local component for only the affected scene. Local editorial
+  illustrations are also the standard zero-cost source for non-hero scenes; they are not counted
+  as unverified generated fallbacks.
 - Inspection-provider failure replaces every unverified generated scene locally.
 - Storage readiness is checked before any paid generation.
 

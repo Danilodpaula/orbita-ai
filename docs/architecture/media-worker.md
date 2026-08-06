@@ -14,7 +14,8 @@ generate bounded assets.
    storage and atomically reserves budget before making any paid call. The default ceilings are
    US$ 0.50 per video and US$ 2.00 in rolling 24-hour reservations.
 3. The research artifact retains 14–18 short narration beats, but the media planner compacts them
-   into eight stronger editorial scenes. Every scene stores its exact narration span, a concrete
+   into twelve editorial scenes. This keeps average visual dwell time close to five seconds while
+   preserving a distinct opener, explanation beats and conclusion. Every scene stores its exact narration span, a concrete
    factual visual brief, anchors such as entities and values, and a semantic cache key. A local
    storyboard can therefore be reviewed before provider spending. Template selection is
    deterministic and uses the opener, context, list, comparison, data, timeline, map and
@@ -36,8 +37,9 @@ generate bounded assets.
 8. Whisper supplies timing only. Those timestamps are projected onto the exact approved script,
    restoring punctuation, spelling and numbers. Scene cuts use the same reconciled word timeline,
    so each visual starts with its matching narration. FFmpeg creates a 1080x1920 H.264/AAC
-   timeline with scene-aware camera motion, voice presence processing, an original local ambient
-   music bed and a separate thumbnail. Caption
+   timeline with scene-aware camera motion, voice presence processing, an original local rhythmic
+   music bed and a separate thumbnail. Captions use phrase-sized groups of up to six words and
+   rebalance one-word orphans before rendering. Caption
    margins are expressed in ASS play-resolution units so the platform safe zone remains visible.
 9. Scene images, voiceover, subtitles, thumbnail and video are uploaded under stable keys.
    Asset rows, usage records, cost, `media.ready` and the processed command commit atomically;
@@ -94,7 +96,7 @@ automatically evicted from reuse queries. See
 
 A successful production smoke requires:
 
-- eight ready scene assets plus voice, exact-script word-aligned subtitle, thumbnail and video
+- twelve ready scene assets plus voice, exact-script word-aligned subtitle, thumbnail and video
   checksums;
 - origin, license, prompt hash, semantic key, factual brief, perceptual hash, theme and inspection
   evidence per image;

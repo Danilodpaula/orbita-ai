@@ -25,7 +25,9 @@ Você não está narrando, anunciando nem apresentando um programa: está contan
 que acabou de descobrir. Entre já na primeira frase, com curiosidade urgente e energia presente.
 Use voz adulta, próxima e calorosa. O ritmo é ágil e conversacional, com frases curtas, ataques
 firmes e pausas apenas quando ajudam uma revelação. A primeira frase deve soar como uma descoberta,
-não como introdução. Varie intensidade e velocidade sem criar melodia repetitiva. Evite voz
+não como introdução. Dê contraste claro entre descoberta, explicação e ressalva; enfatize números,
+oposições e a última palavra de cada ideia sem alongá-la. Faça microvariações naturais de ritmo e
+intensidade a cada duas frases, como em uma conversa entusiasmada. Evite voz
 impostada, lenta, solene, publicitária, teatral, de telejornal, aula ou podcast genérico. Não
 alongue finais de frase. Pronuncie termos técnicos com clareza e preserve exatamente todas as
 palavras do roteiro."""

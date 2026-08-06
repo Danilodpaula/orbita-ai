@@ -98,7 +98,7 @@ def media_command(context: MediaContext) -> MessageEnvelope[MediaRenderRequested
 
 def test_subtitles_are_chunked_and_cover_the_full_duration() -> None:
     script = " ".join(f"palavra{index}" for index in range(18))
-    assert [len(chunk.split()) for chunk in caption_chunks(script)] == [4, 4, 4, 4, 2]
+    assert [len(chunk.split()) for chunk in caption_chunks(script)] == [6, 6, 6]
     srt = build_srt(script, 65)
     assert "00:00:00,000 -->" in srt
     assert "00:01:05,000" in srt
@@ -113,6 +113,27 @@ def test_subtitles_are_chunked_and_cover_the_full_duration() -> None:
     )
     assert "00:00:00,040 --> 00:00:00,950" in aligned
     assert "Agora mudou." in aligned
+
+    no_orphans = build_aligned_srt(
+        tuple(
+            TimedWord(word, index * 0.55, index * 0.55 + 0.45)
+            for index, word in enumerate(
+                [
+                    "Uma",
+                    "startup",
+                    "brasileira",
+                    "acaba",
+                    "de",
+                    "valer",
+                    "1,2",
+                    "bilhão",
+                    "de",
+                    "dólares.",
+                ]
+            )
+        )
+    )
+    assert all(len(block.splitlines()[2].split()) >= 2 for block in no_orphans.split("\n\n"))
 
 
 def test_transcription_timestamps_are_projected_onto_exact_script_text() -> None:
@@ -170,7 +191,7 @@ def test_visual_planner_creates_varied_safe_scene_templates() -> None:
     context = media_context()
     plans = plan_scenes(context)
 
-    assert len(plans) == 8
+    assert len(plans) == 12
     assert plans[0].template.value == "opener"
     assert plans[-1].template.value == "conclusion"
     assert len({plan.template for plan in plans}) >= 6
@@ -596,20 +617,20 @@ async def test_media_service_renders_multiscene_package_with_thumbnail() -> None
     result = await service.render(media_command(context))
 
     assert result.video_asset_id == context.video_asset_id
-    assert renderer.scene_count == 8
+    assert renderer.scene_count == 12
     assert renderer.adjusted_tempo is None
     assert repository.reservations == [Decimal("0.50")]
-    assert len(repository.persisted_assets) == 12
-    assert len(storage.uploads) == 12
+    assert len(repository.persisted_assets) == 16
+    assert len(storage.uploads) == 16
     assert {asset.media_type for asset in repository.persisted_assets} == set(MediaType)
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
-    assert len(images) == 8
+    assert len(images) == 12
     assert len({asset.generation_data["template"] for asset in images}) >= 6
     video = next(
         asset for asset in repository.persisted_assets if asset.media_type == MediaType.VIDEO
     )
     assert video.duration_seconds == 58
-    assert video.generation_data["soundtrack"] == "procedural-ambient-orbita-v2"
+    assert video.generation_data["soundtrack"] == "procedural-rhythmic-orbita-v3"
     assert repository.costs.total_brl > 0
 
 
@@ -630,11 +651,11 @@ async def test_media_service_keeps_provider_failure_inside_single_image_budget()
 
     await service.render(media_command(context))
 
-    assert renderer.scene_count == 8
+    assert renderer.scene_count == 12
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
     assert sum(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images) == 1
     assert (
-        sum(asset.generation_data["model"] == "orbita-editorial-card-v2" for asset in images) == 7
+        sum(asset.generation_data["model"] == "orbita-editorial-card-v2" for asset in images) == 11
     )
 
 
@@ -682,7 +703,7 @@ async def test_media_service_rejects_irrelevant_visual_without_paid_retry() -> N
 
     assert provider.visual_calls == 1
     assert provider.inspection_calls == 1
-    assert renderer.scene_count == 8
+    assert renderer.scene_count == 12
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
     assert sum(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images) == 1
 

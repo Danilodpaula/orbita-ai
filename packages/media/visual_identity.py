@@ -41,7 +41,7 @@ PROTECTED_TERMS = (
     "watermark",
 )
 
-TARGET_RENDER_SCENES = 8
+TARGET_RENDER_SCENES = 12
 
 
 class VisualPolicyError(ValueError):
@@ -137,8 +137,41 @@ STYLE_PROFILES = (
 
 
 def _style_for(position: int, template: SceneTemplate) -> tuple[str, str]:
-    offset = 1 if template in {SceneTemplate.DATA, SceneTemplate.COMPARISON} else 0
-    return STYLE_PROFILES[(position - 1 + offset) % len(STYLE_PROFILES)]
+    return STYLE_PROFILES[(position - 1) % len(STYLE_PROFILES)]
+
+
+def _semantic_family(scenes: tuple[SceneContext, ...]) -> str:
+    text = " ".join(
+        f"{scene.narration} {scene.visual_direction} {scene.on_screen_text}" for scene in scenes
+    ).casefold()
+    families = (
+        ("verification", ("ressalva", "confirmação", "declarad", "divulgad", "métricas")),
+        (
+            "capital",
+            ("capta", "rodada", "valuation", "avaliação", "investimento", "capital", "triplicou"),
+        ),
+        ("documents", ("documento", "evidência", "processos jurídicos")),
+        ("human", ("revisão humana", "decisões sensíveis")),
+        ("origin", ("2023", "são paulo", "nasceu")),
+        ("latam", ("américa latina", "latino-americano", "unicórnio")),
+        ("vertical-ai", ("ia vertical", "problema específico", "capital global")),
+        ("legal-operations", ("operações jurídicas", "lentas", "caras", "cheias de dados")),
+        ("future", ("futuro da ia", "trabalho é mais difícil")),
+    )
+    for family, terms in families:
+        if any(term in text for term in terms):
+            return family
+    return "context"
+
+
+def _group_similarity(left: tuple[SceneContext, ...], right: tuple[SceneContext, ...]) -> float:
+    if _semantic_family(left) == _semantic_family(right):
+        return 100.0
+    left_words = set(re.findall(r"\b[\wÀ-ÿ]{5,}\b", " ".join(s.narration for s in left).casefold()))
+    right_words = set(
+        re.findall(r"\b[\wÀ-ÿ]{5,}\b", " ".join(s.narration for s in right).casefold())
+    )
+    return len(left_words & right_words) / max(len(left_words | right_words), 1)
 
 
 def _compact_scenes(
@@ -159,16 +192,19 @@ def _compact_scenes(
             for index, scene in enumerate(scenes, start=1)
         )
 
-    middle = scenes[1:-1]
-    group_count = target - 2
-    base_size, remainder = divmod(len(middle), group_count)
-    grouped: list[tuple[SceneContext, ...]] = [(scenes[0],)]
-    cursor = 0
-    for group_index in range(group_count):
-        size = base_size + int(group_index < remainder)
-        grouped.append(middle[cursor : cursor + size])
-        cursor += size
-    grouped.append((scenes[-1],))
+    grouped: list[tuple[SceneContext, ...]] = [(scene,) for scene in scenes]
+    while len(grouped) > target:
+        candidates = range(1, len(grouped) - 2)
+        merge_index = max(
+            candidates,
+            key=lambda index: (
+                _group_similarity(grouped[index], grouped[index + 1]),
+                -sum(scene.duration_seconds for scene in grouped[index] + grouped[index + 1]),
+                index,
+            ),
+        )
+        grouped[merge_index] = grouped[merge_index] + grouped[merge_index + 1]
+        del grouped[merge_index + 1]
 
     compacted: list[SceneContext] = []
     for position, group in enumerate(grouped, start=1):
@@ -207,34 +243,63 @@ def _factual_anchors(
             flags=re.IGNORECASE,
         )
     )
-    topic_subject = re.sub(
-        r"\b(?:capta|chega|atinge|avaliação|valuation|de|da|do|e|a|o)\b",
-        " ",
-        topic_title,
-        flags=re.IGNORECASE,
-    )
-    topic_subject = " ".join(topic_subject.split())
-    if topic_subject:
-        anchors.append(topic_subject[:100])
+    subject_match = re.match(r"\s*([A-ZÁÉÍÓÚÂÊÔÃÕÇ][\wÀ-ÿ.-]{1,40})", topic_title)
+    if subject_match:
+        anchors.append(subject_match.group(1))
     return tuple(dict.fromkeys(anchor for anchor in anchors if anchor))[:4]
 
 
 def _visual_brief(scene: SceneContext, topic_title: str, anchors: tuple[str, ...]) -> str:
     combined = f"{scene.narration} {scene.visual_direction}".casefold()
-    if any(term in combined for term in ("capta", "rodada", "investimento", "valuation")):
+    if any(term in combined for term in ("documento", "evidência", "próximos passos")):
         subject = (
-            "fluxo concreto de capital chegando a uma empresa de tecnologia financeira, com "
-            "escala crescente e infraestrutura de pagamentos ao fundo"
+            "camadas de documentos jurídicos físicos sendo conectadas por um único fio coral, "
+            "com evidências convergindo para uma decisão clara"
         )
-    elif any(term in combined for term in ("pagamento", "cartão", "lojista", "comércio")):
+    elif any(term in combined for term in ("revisão humana", "decisões sensíveis", "humana")):
         subject = (
-            "comerciante usando terminal de pagamento em um balcão real, conectado a uma rede "
-            "financeira moderna"
+            "uma mão humana real, anônima, interrompendo um fluxo automatizado antes de duas "
+            "rotas de decisão, com luz lateral quente"
         )
-    elif any(term in combined for term in ("méxico", "colômbia", "américa latina", "região")):
-        subject = "mapa editorial da América Latina com rotas ligando polos de comércio digital"
+    elif any(term in combined for term in ("2023", "são paulo", "nasceu")):
+        subject = (
+            "horizonte reconhecível de São Paulo em gravura editorial, com uma única forma "
+            "emergindo em primeiro plano para representar o início da empresa"
+        )
+    elif any(term in combined for term in ("américa latina", "latino-americano", "região")):
+        subject = (
+            "silhueta cartográfica reconhecível da América Latina com um único polo brasileiro "
+            "irradiando para a região"
+        )
+    elif any(term in combined for term in ("capital global", "ia vertical", "problema específico")):
+        subject = (
+            "múltiplos fluxos globais convergindo para uma ferramenta vertical estreita e "
+            "especializada, em vez de uma plataforma genérica"
+        )
+    elif any(term in combined for term in ("operações jurídicas", "lentas", "caras", "dados")):
+        subject = (
+            "um labirinto compacto de arquivos jurídicos, relógio e camadas de dados atravessado "
+            "por uma passagem estreita"
+        )
+    elif any(term in combined for term in ("ressalva", "divulgados", "confirmação", "declarado")):
+        subject = (
+            "duas pilhas editoriais separadas: uma sustentada por várias fontes independentes e "
+            "outra por uma única declaração, sem palavras dentro da arte"
+        )
+    elif any(term in combined for term in ("futuro da ia", "trabalho é mais difícil")):
+        subject = (
+            "paisagem brasileira tátil ao amanhecer, com um caminho preciso atravessando o relevo "
+            "mais difícil até um horizonte luminoso"
+        )
+    elif any(term in combined for term in ("capta", "rodada", "investimento", "valuation")):
+        subject = (
+            "fluxo concreto de capital chegando a uma empresa brasileira de tecnologia jurídica, "
+            "com círculos de escala crescente e um único ponto de chegada"
+        )
     elif any(term in combined for term in ("crescimento", "expansão", "escala")):
-        subject = "progressão visual concreta de pequenos lojistas para uma rede de grande escala"
+        subject = (
+            "progressão visual concreta de uma operação pequena para uma rede de grande escala"
+        )
     else:
         subject = _redact_protected_terms(scene.visual_direction) or topic_title
     anchor_text = ", ".join(anchors) or topic_title

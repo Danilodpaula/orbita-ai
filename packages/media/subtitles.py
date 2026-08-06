@@ -6,8 +6,9 @@ from difflib import SequenceMatcher
 
 from packages.media.schemas import ScenePlan, TimedWord
 
-MAX_WORDS_PER_CAPTION = 4
-MAX_CAPTION_SECONDS = 1.8
+MIN_WORDS_PER_CAPTION = 2
+MAX_WORDS_PER_CAPTION = 6
+MAX_CAPTION_SECONDS = 2.4
 
 
 def _timestamp(seconds: float) -> str:
@@ -22,10 +23,37 @@ def caption_chunks(script: str) -> list[str]:
     words = re.findall(r"\S+", script.strip())
     if not words:
         raise ValueError("script cannot be empty")
-    return [
-        " ".join(words[index : index + MAX_WORDS_PER_CAPTION])
+    chunks = [
+        words[index : index + MAX_WORDS_PER_CAPTION]
         for index in range(0, len(words), MAX_WORDS_PER_CAPTION)
     ]
+    if len(chunks) > 1 and len(chunks[-1]) == 1:
+        chunks[-1].insert(0, chunks[-2].pop())
+    return [" ".join(chunk) for chunk in chunks]
+
+
+def _timed_groups(sentence: list[TimedWord]) -> list[list[TimedWord]]:
+    groups: list[list[TimedWord]] = []
+    current: list[TimedWord] = []
+    for word in sentence:
+        candidate_duration = word.end_seconds - (
+            current[0].start_seconds if current else word.start_seconds
+        )
+        if current and (
+            len(current) >= MAX_WORDS_PER_CAPTION
+            or (len(current) >= MIN_WORDS_PER_CAPTION and candidate_duration > MAX_CAPTION_SECONDS)
+        ):
+            groups.append(current)
+            current = []
+        current.append(word)
+    if current:
+        groups.append(current)
+    if len(groups) > 1 and len(groups[-1]) == 1:
+        if len(groups[-2]) + 1 <= MAX_WORDS_PER_CAPTION + 1:
+            groups[-2].extend(groups.pop())
+        else:
+            groups[-1].insert(0, groups[-2].pop())
+    return groups
 
 
 def build_srt(script: str, duration_seconds: float) -> str:
@@ -63,22 +91,7 @@ def build_aligned_srt(words: tuple[TimedWord, ...], *, time_scale: float = 1.0) 
 
     groups: list[list[TimedWord]] = []
     for sentence in sentences:
-        chunk_count = max(1, (len(sentence) + MAX_WORDS_PER_CAPTION - 1) // MAX_WORDS_PER_CAPTION)
-        base_size, remainder = divmod(len(sentence), chunk_count)
-        cursor = 0
-        for chunk_index in range(chunk_count):
-            size = base_size + int(chunk_index < remainder)
-            group = sentence[cursor : cursor + size]
-            cursor += size
-            if (
-                group
-                and group[-1].end_seconds - group[0].start_seconds > MAX_CAPTION_SECONDS
-                and len(group) > 2
-            ):
-                split = len(group) // 2
-                groups.extend((group[:split], group[split:]))
-            else:
-                groups.append(group)
+        groups.extend(_timed_groups(sentence))
 
     timings = [
         [

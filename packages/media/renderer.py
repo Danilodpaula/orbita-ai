@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,7 +31,13 @@ def _escape_drawtext(value: str) -> str:
         .replace("%", r"\%")
         .replace("[", r"\[")
         .replace("]", r"\]")
+        .replace("\n", r"\n")
     )
+
+
+def _scene_headline(value: str) -> str:
+    normalized = " ".join(value.upper().split())
+    return "\n".join(textwrap.wrap(normalized, width=24)[:2])
 
 
 def _motion_filter(motion: str, width: int, height: int) -> str:
@@ -174,7 +181,8 @@ class FFmpegRenderer:
                     "+0.010*sin(2*PI*130.81*t)*(0.72+0.28*sin(2*PI*0.125*t))"
                     "+0.008*sin(2*PI*164.81*t)*(0.70+0.30*sin(2*PI*0.1875*t))"
                     "+0.007*sin(2*PI*196*t)*(0.68+0.32*sin(2*PI*0.25*t))"
-                    "+0.004*sin(2*PI*261.63*t)*(0.55+0.45*sin(2*PI*0.5*t))):s=48000"
+                    "+0.004*sin(2*PI*261.63*t)*(0.55+0.45*sin(2*PI*0.5*t))"
+                    "+0.0035*sin(2*PI*523.25*t)*pow(max(0\\,sin(2*PI*2*t))\\,10)):s=48000"
                 ),
             ]
         )
@@ -183,7 +191,7 @@ class FFmpegRenderer:
         filters: list[str] = []
         for index, (plan, duration) in enumerate(zip(scene_plans, scene_durations, strict=True)):
             motion = _motion_filter(plan.motion, width, height)
-            scene_text = _escape_drawtext(plan.on_screen_text.upper())
+            scene_text = _escape_drawtext(_scene_headline(plan.on_screen_text))
             filters.append(
                 f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},{motion},trim=duration={duration:.3f},setpts=PTS-STARTPTS,"
@@ -192,17 +200,17 @@ class FFmpegRenderer:
                 "drawtext=font='Montserrat SemiBold':"
                 "text='SINAL FUTURO':fontcolor=white:fontsize=25:x=82:y=76,"
                 "drawtext=font='Montserrat SemiBold':"
-                f"text='{scene_text}':fontcolor=white:fontsize=43:x=64:y=178:"
-                f"box=1:boxcolor={THEME.background}@0.54:boxborderw=16[v{index}]"
+                f"text='{scene_text}':fontcolor=white:fontsize=39:line_spacing=10:x=64:y=178:"
+                f"box=1:boxcolor={THEME.background}@0.68:boxborderw=16[v{index}]"
             )
         filters.append(
             "".join(f"[v{index}]" for index in range(len(scene_paths)))
             + f"concat=n={len(scene_paths)}:v=1:a=0[sequence]"
         )
         subtitle_filter = (
-            f"subtitles={subtitle_path.name}:force_style='FontName=Montserrat SemiBold,FontSize=15,"
-            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00101010,BackColour=&H00000000,"
-            "BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginL=16,MarginR=24,MarginV=48'"
+            f"subtitles={subtitle_path.name}:force_style='FontName=Montserrat SemiBold,FontSize=14,"
+            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00101010,BackColour=&H70000000,"
+            "BorderStyle=3,Outline=1,Shadow=0,Alignment=2,MarginL=42,MarginR=42,MarginV=52'"
         )
         filters.append(f"[sequence]{subtitle_filter}[vout]")
         tempo = source_duration / target_duration
