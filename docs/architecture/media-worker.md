@@ -92,6 +92,17 @@ the job exits. Catalog objects remain available for provenance; an expired entry
 automatically evicted from reuse queries. See
 [`visual-asset-policy.md`](../operations/visual-asset-policy.md).
 
+A zero-cost local preview can be rendered from an approved context, an existing voiceover and
+its timing file without calling provider APIs:
+
+```bash
+uv run python -m scripts.render_media_preview \
+  --context context.json \
+  --voiceover voiceover.mp3 \
+  --timing-srt timing.srt \
+  --output .data/media-preview
+```
+
 ## Validation
 
 A successful production smoke requires:
