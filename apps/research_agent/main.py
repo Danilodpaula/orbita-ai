@@ -1,4 +1,4 @@
-from packages.runtime.worker import run
+from packages.runtime.research_agent import run
 
 if __name__ == "__main__":
-    run("research-agent")
+    run()

@@ -183,3 +183,25 @@ async def test_rss_collector_parses_feed_and_cache_avoids_duplicate_request() ->
     assert first[0].source_kind == TrendSourceKind.RSS
     assert first[0].external_id == "item-1"
     assert first[0].metrics.rank == 1
+
+
+@pytest.mark.asyncio
+async def test_rss_collector_balances_results_across_brazilian_feeds() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        domain = request.url.host
+        items = "".join(
+            f"<item><guid>{domain}-{index}</guid><title>{domain} notícia {index}</title>"
+            f"<link>https://{domain}/noticia-{index}</link></item>"
+            for index in range(5)
+        )
+        return httpx.Response(200, request=request, text=f"<rss><channel>{items}</channel></rss>")
+
+    feeds = ["https://tecnoblog.net/feed/", "https://canaltech.com.br/rss/"]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        signals = await RssCollector(feeds, client).collect(["tecnologia"], 4)
+
+    assert len(signals) == 4
+    assert {signal.url.split("/", 3)[2] for signal in signals} == {
+        "tecnoblog.net",
+        "canaltech.com.br",
+    }

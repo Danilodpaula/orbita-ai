@@ -1,9 +1,11 @@
 import uuid
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
 
 from packages.contracts.messages import (
+    MediaRenderRequested,
     MessageEnvelope,
     MessageType,
     ResearchTopicRequested,
@@ -31,3 +33,20 @@ def test_message_envelope_round_trip() -> None:
 def test_research_requires_two_sources() -> None:
     with pytest.raises(ValidationError):
         ResearchTopicRequested(topic_id=uuid.uuid4(), minimum_sources=1)
+
+
+def test_media_contract_defaults_to_unapproved_and_caps_spending() -> None:
+    request = MediaRenderRequested(topic_id=uuid.uuid4(), script_id=uuid.uuid4())
+
+    assert request.paid_media_approved is False
+    assert request.storyboard_approved is False
+    assert request.maximum_provider_cost_usd == Decimal("0.50")
+    assert request.maximum_generated_images == 1
+
+    with pytest.raises(ValidationError):
+        MediaRenderRequested(
+            topic_id=uuid.uuid4(),
+            script_id=uuid.uuid4(),
+            paid_media_approved=True,
+            maximum_provider_cost_usd=Decimal("0.51"),
+        )

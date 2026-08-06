@@ -31,3 +31,4 @@ secrets/
 .wrangler/
 coverage.xml
 htmlcov/
+output/

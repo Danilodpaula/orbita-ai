@@ -16,14 +16,16 @@ from packages.contracts.messages import (
     MediaRenderRequested,
     MessageEnvelope,
     MessageType,
+    ResearchTopicRequested,
     TrendScanRequested,
 )
-from packages.database.models import OutboxMessage
+from packages.database.models import OutboxMessage, Script, Topic
 from packages.database.session import database_session_factory
 from packages.observability.logging import configure_logging
 from packages.runtime.streams import (
     EVENTS_STREAM,
     MEDIA_COMMAND_STREAM,
+    RESEARCH_COMMAND_STREAM,
     SMOKE_IDEMPOTENCY_PREFIX,
     TREND_COMMAND_STREAM,
     close_redis_client,
@@ -57,6 +59,22 @@ class SmokeMediaRenderStatus(BaseModel):
 
 
 class TrendScanCreated(BaseModel):
+    status: Literal["queued"]
+    command_stream: str
+    command_message_id: uuid.UUID
+    correlation_id: uuid.UUID
+    duplicate: bool = False
+
+
+class ResearchTopicCreated(BaseModel):
+    status: Literal["queued"]
+    command_stream: str
+    command_message_id: uuid.UUID
+    correlation_id: uuid.UUID
+    duplicate: bool = False
+
+
+class MediaRenderCreated(BaseModel):
     status: Literal["queued"]
     command_stream: str
     command_message_id: uuid.UUID
@@ -194,6 +212,173 @@ async def create_trend_scan(
     return TrendScanCreated(
         status="queued",
         command_stream=TREND_COMMAND_STREAM,
+        command_message_id=command.message_id,
+        correlation_id=correlation_id,
+    )
+
+
+@app.post(
+    "/commands/research-topic",
+    response_model=ResearchTopicCreated,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["commands"],
+)
+async def create_topic_research(
+    request: ResearchTopicRequested,
+    idempotency_key: Annotated[
+        str,
+        Header(alias="Idempotency-Key", min_length=1, max_length=255),
+    ],
+) -> ResearchTopicCreated:
+    correlation_id = uuid.uuid4()
+    command = MessageEnvelope[ResearchTopicRequested](
+        message_type=MessageType.RESEARCH_TOPIC_REQUESTED,
+        producer="api",
+        correlation_id=correlation_id,
+        idempotency_key=idempotency_key,
+        payload=request,
+    )
+    session_factory = database_session_factory()
+    async with session_factory() as session, session.begin():
+        topic_exists = await session.scalar(select(Topic.id).where(Topic.id == request.topic_id))
+        if topic_exists is None:
+            raise HTTPException(status_code=404, detail="Topic not found.")
+        inserted_id = await session.scalar(
+            insert(OutboxMessage)
+            .values(
+                id=uuid.uuid4(),
+                message_type=command.message_type.value,
+                idempotency_key=idempotency_key,
+                payload=command.model_dump(mode="json"),
+                correlation_id=correlation_id,
+                attempt=0,
+            )
+            .on_conflict_do_nothing(index_elements=[OutboxMessage.idempotency_key])
+            .returning(OutboxMessage.id)
+        )
+        if inserted_id is None:
+            existing = await session.scalar(
+                select(OutboxMessage).where(OutboxMessage.idempotency_key == idempotency_key)
+            )
+            if existing is None:
+                raise RuntimeError("idempotent command insert did not return the existing row")
+            if existing.message_type != MessageType.RESEARCH_TOPIC_REQUESTED:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency key is already used by another command.",
+                )
+            existing_command = MessageEnvelope[ResearchTopicRequested].model_validate(
+                existing.payload
+            )
+            return ResearchTopicCreated(
+                status="queued",
+                command_stream=RESEARCH_COMMAND_STREAM,
+                command_message_id=existing_command.message_id,
+                correlation_id=existing_command.correlation_id,
+                duplicate=True,
+            )
+
+    logger.info(
+        "topic_research_queued",
+        extra={
+            "correlation_id": str(correlation_id),
+            "message_id": str(command.message_id),
+            "topic_id": str(request.topic_id),
+        },
+    )
+    return ResearchTopicCreated(
+        status="queued",
+        command_stream=RESEARCH_COMMAND_STREAM,
+        command_message_id=command.message_id,
+        correlation_id=correlation_id,
+    )
+
+
+@app.post(
+    "/commands/media-render",
+    response_model=MediaRenderCreated,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["commands"],
+)
+async def create_media_render(
+    request: MediaRenderRequested,
+    idempotency_key: Annotated[
+        str,
+        Header(alias="Idempotency-Key", min_length=1, max_length=255),
+    ],
+) -> MediaRenderCreated:
+    if not request.paid_media_approved:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Paid media rendering requires explicit approval.",
+        )
+    if not request.storyboard_approved:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Media rendering requires an approved semantic storyboard.",
+        )
+    correlation_id = uuid.uuid4()
+    command = MessageEnvelope[MediaRenderRequested](
+        message_type=MessageType.MEDIA_RENDER_REQUESTED,
+        producer="api",
+        correlation_id=correlation_id,
+        idempotency_key=idempotency_key,
+        payload=request,
+    )
+    session_factory = database_session_factory()
+    async with session_factory() as session, session.begin():
+        script = await session.get(Script, request.script_id)
+        if script is None or script.topic_id != request.topic_id:
+            raise HTTPException(status_code=404, detail="Topic/script pair not found.")
+        inserted_id = await session.scalar(
+            insert(OutboxMessage)
+            .values(
+                id=uuid.uuid4(),
+                message_type=command.message_type.value,
+                idempotency_key=idempotency_key,
+                payload=command.model_dump(mode="json"),
+                correlation_id=correlation_id,
+                attempt=0,
+            )
+            .on_conflict_do_nothing(index_elements=[OutboxMessage.idempotency_key])
+            .returning(OutboxMessage.id)
+        )
+        if inserted_id is None:
+            existing = await session.scalar(
+                select(OutboxMessage).where(OutboxMessage.idempotency_key == idempotency_key)
+            )
+            if existing is None:
+                raise RuntimeError("idempotent command insert did not return the existing row")
+            if existing.message_type != MessageType.MEDIA_RENDER_REQUESTED:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency key is already used by another command.",
+                )
+            existing_command = MessageEnvelope[MediaRenderRequested].model_validate(
+                existing.payload
+            )
+            return MediaRenderCreated(
+                status="queued",
+                command_stream=MEDIA_COMMAND_STREAM,
+                command_message_id=existing_command.message_id,
+                correlation_id=existing_command.correlation_id,
+                duplicate=True,
+            )
+
+    logger.info(
+        "media_render_queued",
+        extra={
+            "correlation_id": str(correlation_id),
+            "message_id": str(command.message_id),
+            "topic_id": str(request.topic_id),
+            "script_id": str(request.script_id),
+            "maximum_provider_cost_usd": str(request.maximum_provider_cost_usd),
+            "maximum_generated_images": request.maximum_generated_images,
+        },
+    )
+    return MediaRenderCreated(
+        status="queued",
+        command_stream=MEDIA_COMMAND_STREAM,
         command_message_id=command.message_id,
         correlation_id=correlation_id,
     )

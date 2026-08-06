@@ -1,5 +1,6 @@
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Generic, Literal, TypeVar
 
@@ -64,8 +65,16 @@ class MediaRenderRequested(ContractModel):
     script_id: uuid.UUID
     width: int = 1080
     height: int = 1920
-    minimum_duration_seconds: int = 65
-    maximum_duration_seconds: int = 85
+    minimum_duration_seconds: int = 50
+    maximum_duration_seconds: int = 65
+    paid_media_approved: bool = False
+    storyboard_approved: bool = False
+    maximum_provider_cost_usd: Decimal = Field(
+        default=Decimal("0.50"),
+        ge=Decimal("0.01"),
+        le=Decimal("0.50"),
+    )
+    maximum_generated_images: int = Field(default=1, ge=0, le=1)
 
 
 class MediaReady(ContractModel):
