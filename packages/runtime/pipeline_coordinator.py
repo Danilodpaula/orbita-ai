@@ -19,7 +19,16 @@ from packages.contracts.messages import (
     ScriptReady,
 )
 from packages.database.models import OutboxMessage, ProcessedMessage
-from packages.runtime.streams import EVENTS_STREAM, message_json_from_stream_fields
+from packages.runtime.retry import (
+    DEFAULT_RETRY_POLICY,
+    dead_letter_and_ack,
+    stream_delivery_count,
+)
+from packages.runtime.streams import (
+    DEAD_LETTER_STREAM,
+    EVENTS_STREAM,
+    message_json_from_stream_fields,
+)
 
 CONSUMER_GROUP = "pipeline-coordinator"
 CONSUMER_NAME = "pipeline-coordinator"
@@ -50,7 +59,7 @@ class PipelineCoordinator:
             await self._redis.xgroup_create(  # pyright: ignore[reportUnknownMemberType]
                 EVENTS_STREAM,
                 CONSUMER_GROUP,
-                id="$",
+                id="0",
                 mkstream=True,
             )
         except ResponseError as exc:
@@ -88,6 +97,30 @@ class PipelineCoordinator:
             EVENTS_STREAM,
             CONSUMER_GROUP,
             stream_id,
+        )
+
+    async def delivery_count(self, stream_id: str) -> int:
+        return await stream_delivery_count(
+            self._redis,
+            EVENTS_STREAM,
+            CONSUMER_GROUP,
+            stream_id,
+        )
+
+    async def move_to_dead_letter(
+        self,
+        stream_id: str,
+        fields: Mapping[str, object],
+        exc: Exception,
+    ) -> None:
+        await dead_letter_and_ack(
+            self._redis,
+            dead_letter_stream=DEAD_LETTER_STREAM,
+            source_stream=EVENTS_STREAM,
+            consumer_group=CONSUMER_GROUP,
+            source_stream_id=stream_id,
+            original_message=message_json_from_stream_fields(fields),
+            error_type=type(exc).__name__,
         )
 
     async def coordinate_script(
@@ -155,7 +188,31 @@ class PipelineCoordinator:
                 batches = [(EVENTS_STREAM, stale)] if stale else await self.read()
                 for _, messages in batches:
                     for stream_id, fields in messages:
-                        await self.handle(str(stream_id), fields)
+                        try:
+                            await self.handle(str(stream_id), fields)
+                        except Exception as exc:
+                            deliveries = await self.delivery_count(str(stream_id))
+                            should_dead_letter = isinstance(
+                                exc, (LookupError, ValueError)
+                            ) or DEFAULT_RETRY_POLICY.exhausted(deliveries)
+                            if should_dead_letter:
+                                await self.move_to_dead_letter(str(stream_id), fields, exc)
+                            self._logger.exception(
+                                "pipeline_coordinator_message_failed",
+                                extra={
+                                    "stream_id": str(stream_id),
+                                    "error_type": type(exc).__name__,
+                                    "deliveries": deliveries,
+                                    "dead_lettered": should_dead_letter,
+                                    "next_retry_seconds": (
+                                        None
+                                        if should_dead_letter
+                                        else DEFAULT_RETRY_POLICY.delay_seconds(deliveries)
+                                    ),
+                                },
+                            )
+                            if not should_dead_letter:
+                                await asyncio.sleep(DEFAULT_RETRY_POLICY.delay_seconds(deliveries))
             except Exception as exc:
                 self._logger.exception(
                     "pipeline_coordinator_iteration_failed",

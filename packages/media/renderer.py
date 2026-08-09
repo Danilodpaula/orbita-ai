@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
 from packages.media.schemas import ScenePlan
+from packages.media.subtitles import caption_force_style
 from packages.media.visual_identity import THEME
 
 
@@ -21,6 +24,105 @@ class RenderProbe:
     height: int
     video_codec: str
     audio_codec: str
+    has_audio: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class AudioNormalizationReport:
+    input_duration_seconds: float
+    output_duration_seconds: float
+    trimmed_seconds: float
+    integrated_loudness_lufs: float
+    true_peak_dbfs: float
+    silent_ratio: float
+
+    def metadata(self) -> dict[str, float]:
+        return {
+            "input_duration_seconds": self.input_duration_seconds,
+            "output_duration_seconds": self.output_duration_seconds,
+            "trimmed_seconds": self.trimmed_seconds,
+            "integrated_loudness_lufs": self.integrated_loudness_lufs,
+            "true_peak_dbfs": self.true_peak_dbfs,
+            "silent_ratio": self.silent_ratio,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RenderQualityAnalysis:
+    black_frame_ratio: float
+    silent_ratio: float
+    freeze_ratio: float
+    detected_scene_changes: int
+    integrated_loudness_lufs: float
+    true_peak_dbfs: float
+
+    def metadata(self) -> dict[str, float | int]:
+        return {
+            "black_frame_ratio": self.black_frame_ratio,
+            "silent_ratio": self.silent_ratio,
+            "freeze_ratio": self.freeze_ratio,
+            "detected_scene_changes": self.detected_scene_changes,
+            "integrated_loudness_lufs": self.integrated_loudness_lufs,
+            "true_peak_dbfs": self.true_peak_dbfs,
+        }
+
+
+def _sum_durations(log: str, label: str) -> float:
+    return sum(float(value) for value in re.findall(rf"{re.escape(label)}[:=]\s*([0-9.]+)", log))
+
+
+def _last_finite_metric(log: str, pattern: str, default: float) -> float:
+    matches = re.findall(pattern, log, flags=re.IGNORECASE)
+    for raw in reversed(matches):
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            return value
+    return default
+
+
+def parse_audio_quality_log(log: str, *, duration_seconds: float) -> tuple[float, float, float]:
+    silence = min(_sum_durations(log, "silence_duration"), duration_seconds)
+    loudness = _last_finite_metric(
+        log,
+        r"\bI:\s*(-?[0-9]+(?:\.[0-9]+)?)\s+LUFS",
+        -99.0,
+    )
+    peak = _last_finite_metric(
+        log,
+        r"\bPeak:\s*(-?[0-9]+(?:\.[0-9]+)?)\s+dBFS",
+        0.0,
+    )
+    return (
+        round(silence / max(duration_seconds, 0.001), 6),
+        loudness,
+        peak,
+    )
+
+
+def parse_render_quality_logs(
+    video_log: str,
+    audio_log: str,
+    *,
+    duration_seconds: float,
+) -> RenderQualityAnalysis:
+    black_duration = min(_sum_durations(video_log, "black_duration"), duration_seconds)
+    freeze_duration = min(_sum_durations(video_log, "freeze_duration"), duration_seconds)
+    scene_changes = len(re.findall(r"Parsed_showinfo[^\n]*\bn:\s*\d+", video_log))
+    silent_ratio, loudness, peak = parse_audio_quality_log(
+        audio_log,
+        duration_seconds=duration_seconds,
+    )
+    return RenderQualityAnalysis(
+        black_frame_ratio=round(black_duration / max(duration_seconds, 0.001), 6),
+        silent_ratio=silent_ratio,
+        freeze_ratio=round(freeze_duration / max(duration_seconds, 0.001), 6),
+        detected_scene_changes=scene_changes,
+        integrated_loudness_lufs=loudness,
+        true_peak_dbfs=peak,
+    )
 
 
 def _escape_drawtext(value: str) -> str:
@@ -104,13 +206,17 @@ class FFmpegRenderer:
             raise RenderError(f"render probe failed: {stderr.decode(errors='replace')[-500:]}")
         payload = json.loads(stdout)
         video = next(stream for stream in payload["streams"] if stream["codec_type"] == "video")
-        audio = next(stream for stream in payload["streams"] if stream["codec_type"] == "audio")
+        audio = next(
+            (stream for stream in payload["streams"] if stream["codec_type"] == "audio"),
+            None,
+        )
         return RenderProbe(
             duration_seconds=float(payload["format"]["duration"]),
             width=int(video["width"]),
             height=int(video["height"]),
             video_codec=str(video["codec_name"]),
-            audio_codec=str(audio["codec_name"]),
+            audio_codec=str(audio["codec_name"]) if audio else "",
+            has_audio=audio is not None,
         )
 
     async def adjust_audio_tempo(
@@ -144,6 +250,154 @@ class FFmpegRenderer:
             raise RenderError(
                 f"ffmpeg audio tempo adjustment failed: {stderr.decode(errors='replace')[-1000:]}"
             )
+
+    async def _analyze_audio(self, audio_path: Path) -> str:
+        process = await asyncio.create_subprocess_exec(
+            self._ffmpeg_path,
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            audio_path.name,
+            "-vn",
+            "-af",
+            "silencedetect=n=-45dB:d=0.35,ebur128=peak=true",
+            "-f",
+            "null",
+            "-",
+            cwd=str(audio_path.parent),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode != 0:
+            raise RenderError(
+                f"ffmpeg audio analysis failed: {stderr.decode(errors='replace')[-1000:]}"
+            )
+        return stderr.decode(errors="replace")
+
+    async def normalize_voiceover(
+        self,
+        *,
+        input_path: Path,
+        output_path: Path,
+    ) -> AudioNormalizationReport:
+        input_duration = await self.probe_duration(input_path)
+        process = await asyncio.create_subprocess_exec(
+            self._ffmpeg_path,
+            "-y",
+            "-i",
+            input_path.name,
+            "-af",
+            (
+                "silenceremove=start_periods=1:start_duration=0.15:start_threshold=-50dB,"
+                "areverse,silenceremove=start_periods=1:start_duration=0.30:"
+                "start_threshold=-50dB,areverse,loudnorm=I=-16:TP=-1.5:LRA=7"
+            ),
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "160k",
+            output_path.name,
+            cwd=str(output_path.parent),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode != 0:
+            raise RenderError(
+                f"ffmpeg voice normalization failed: {stderr.decode(errors='replace')[-1000:]}"
+            )
+        output_duration = await self.probe_duration(output_path)
+        analysis_log = await self._analyze_audio(output_path)
+        silent_ratio, loudness, peak = parse_audio_quality_log(
+            analysis_log,
+            duration_seconds=output_duration,
+        )
+        return AudioNormalizationReport(
+            input_duration_seconds=round(input_duration, 3),
+            output_duration_seconds=round(output_duration, 3),
+            trimmed_seconds=round(max(input_duration - output_duration, 0.0), 3),
+            integrated_loudness_lufs=loudness,
+            true_peak_dbfs=peak,
+            silent_ratio=silent_ratio,
+        )
+
+    async def analyze_render(self, video_path: Path) -> RenderQualityAnalysis:
+        probe = await self.probe_render(video_path)
+        duration = probe.duration_seconds
+        video_process = await asyncio.create_subprocess_exec(
+            self._ffmpeg_path,
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            video_path.name,
+            "-an",
+            "-vf",
+            (
+                "blackdetect=d=0.10:pix_th=0.10,freezedetect=n=-50dB:d=0.8,"
+                "select='gt(scene,0.28)',showinfo"
+            ),
+            "-f",
+            "null",
+            "-",
+            cwd=str(video_path.parent),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        audio_process = (
+            await asyncio.create_subprocess_exec(
+                self._ffmpeg_path,
+                "-hide_banner",
+                "-nostats",
+                "-i",
+                video_path.name,
+                "-vn",
+                "-af",
+                "silencedetect=n=-45dB:d=0.35,ebur128=peak=true",
+                "-f",
+                "null",
+                "-",
+                cwd=str(video_path.parent),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            if probe.has_audio
+            else None
+        )
+        if audio_process is None:
+            _, video_stderr = await video_process.communicate()
+            audio_stderr = b""
+        else:
+            (_, video_stderr), (_, audio_stderr) = await asyncio.gather(
+                video_process.communicate(),
+                audio_process.communicate(),
+            )
+        if video_process.returncode != 0:
+            raise RenderError(
+                "ffmpeg video quality analysis failed: "
+                + video_stderr.decode(errors="replace")[-1000:]
+            )
+        if audio_process is not None and audio_process.returncode != 0:
+            raise RenderError(
+                "ffmpeg render audio analysis failed: "
+                + audio_stderr.decode(errors="replace")[-1000:]
+            )
+        analysis = parse_render_quality_logs(
+            video_stderr.decode(errors="replace"),
+            audio_stderr.decode(errors="replace"),
+            duration_seconds=duration,
+        )
+        if probe.has_audio:
+            return analysis
+        return RenderQualityAnalysis(
+            black_frame_ratio=analysis.black_frame_ratio,
+            silent_ratio=1.0,
+            freeze_ratio=analysis.freeze_ratio,
+            detected_scene_changes=analysis.detected_scene_changes,
+            integrated_loudness_lufs=-99.0,
+            true_peak_dbfs=0.0,
+        )
 
     async def render_scenes(
         self,
@@ -207,24 +461,33 @@ class FFmpegRenderer:
             "".join(f"[v{index}]" for index in range(len(scene_paths)))
             + f"concat=n={len(scene_paths)}:v=1:a=0[sequence]"
         )
-        subtitle_filter = (
-            f"subtitles={subtitle_path.name}:force_style='FontName=Montserrat SemiBold,FontSize=14,"
-            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00101010,BackColour=&H70000000,"
-            "BorderStyle=3,Outline=1,Shadow=0,Alignment=2,MarginL=42,MarginR=42,MarginV=52'"
+        subtitle_style = caption_force_style(
+            video_width=width,
+            video_height=height,
+            horizontal_safe_px=THEME.right_safe_px,
+            bottom_safe_px=THEME.bottom_safe_px,
         )
+        subtitle_filter = f"subtitles={subtitle_path.name}:force_style='{subtitle_style}'"
         filters.append(f"[sequence]{subtitle_filter}[vout]")
         tempo = source_duration / target_duration
         filters.append(
             f"[{audio_index}:a]atempo={tempo:.6f},highpass=f=75,"
             "equalizer=f=2600:t=q:w=1.2:g=2.5,"
-            "acompressor=threshold=0.10:ratio=3:attack=8:release=80:makeup=1.5,"
-            "loudnorm=I=-16:TP=-1.5:LRA=7[voice]"
+            "acompressor=threshold=0.10:ratio=3:attack=8:release=80:makeup=1.5[voice_pre]"
         )
+        filters.append("[voice_pre]asplit=2[voice_mix][voice_sidechain]")
         filters.append(
             f"[{bed_index}:a]lowpass=f=2200,highpass=f=45,volume=0.22,"
             f"afade=t=in:st=0:d=1.2,afade=t=out:st={max(target_duration - 1.8, 0):.3f}:d=1.8[bed]"
         )
-        filters.append("[voice][bed]amix=inputs=2:duration=first:normalize=0[aout]")
+        filters.append(
+            "[bed][voice_sidechain]sidechaincompress="
+            "threshold=0.035:ratio=10:attack=12:release=250[ducked_bed]"
+        )
+        filters.append(
+            "[voice_mix][ducked_bed]amix=inputs=2:duration=first:normalize=0,"
+            "loudnorm=I=-16:TP=-1.5:LRA=7[aout]"
+        )
 
         command.extend(
             [

@@ -18,6 +18,7 @@ class MessageType(StrEnum):
     PUBLICATION_PUBLISH_REQUESTED = "publication.publish.requested"
     PUBLICATION_COMPLETED = "publication.completed"
     PUBLICATION_FAILED = "publication.failed"
+    PUBLICATION_DEFERRED = "publication.deferred"
     METRICS_COLLECT_REQUESTED = "metrics.collect.requested"
     METRICS_CAPTURED = "metrics.captured"
 
@@ -96,6 +97,7 @@ class PublicationCompleted(ContractModel):
     platform: Literal["youtube", "tiktok"]
     external_id: str
     external_url: str
+    provider_status: str | None = None
 
 
 class PublicationFailed(ContractModel):
@@ -103,6 +105,13 @@ class PublicationFailed(ContractModel):
     platform: Literal["youtube", "tiktok"]
     retryable: bool
     error_code: str
+
+
+class PublicationDeferred(ContractModel):
+    publication_id: uuid.UUID
+    platform: Literal["youtube", "tiktok"]
+    reason_code: str
+    action_required: bool = True
 
 
 class MetricsCollectRequested(ContractModel):

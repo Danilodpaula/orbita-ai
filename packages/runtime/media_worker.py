@@ -31,11 +31,15 @@ from packages.media.repository import MediaInProgressError, MediaRepository
 from packages.media.service import MediaService
 from packages.media.storage import ObjectStorage
 from packages.observability.logging import configure_logging
+from packages.runtime.retry import (
+    DEFAULT_RETRY_POLICY,
+    dead_letter_and_ack,
+    stream_delivery_count,
+)
 from packages.runtime.streams import (
     DEAD_LETTER_STREAM,
     EVENTS_STREAM,
     MEDIA_COMMAND_STREAM,
-    MESSAGE_FIELD,
     SMOKE_IDEMPOTENCY_PREFIX,
     close_redis_client,
     message_json_from_stream_fields,
@@ -152,16 +156,12 @@ async def acknowledge(client: Redis, stream_id: str) -> None:
 
 
 async def delivery_count(client: Redis, stream_id: str) -> int:
-    entries = await client.xpending_range(  # pyright: ignore[reportUnknownMemberType]
+    return await stream_delivery_count(
+        client,
         MEDIA_COMMAND_STREAM,
         CONSUMER_GROUP,
-        min=stream_id,
-        max=stream_id,
-        count=1,
+        stream_id,
     )
-    if not entries:
-        return 1
-    return int(entries[0].get("times_delivered", 1))
 
 
 async def move_to_dead_letter(
@@ -170,17 +170,15 @@ async def move_to_dead_letter(
     fields: Mapping[str, object],
     exc: Exception,
 ) -> None:
-    await client.xadd(  # pyright: ignore[reportUnknownMemberType]
-        DEAD_LETTER_STREAM,
-        {
-            MESSAGE_FIELD: message_json_from_stream_fields(fields),
-            "consumer": CONSUMER_GROUP,
-            "source_stream": MEDIA_COMMAND_STREAM,
-            "source_stream_id": stream_id,
-            "error_type": type(exc).__name__,
-        },
+    await dead_letter_and_ack(
+        client,
+        dead_letter_stream=DEAD_LETTER_STREAM,
+        source_stream=MEDIA_COMMAND_STREAM,
+        consumer_group=CONSUMER_GROUP,
+        source_stream_id=stream_id,
+        original_message=message_json_from_stream_fields(fields),
+        error_type=type(exc).__name__,
     )
-    await acknowledge(client, stream_id)
 
 
 async def publish_smoke_result(
@@ -287,10 +285,15 @@ async def serve() -> None:
                     except Exception as exc:
                         deliveries = await delivery_count(redis, str(stream_id))
                         should_dead_letter = not isinstance(exc, MediaInProgressError) and (
-                            is_permanent_failure(exc) or deliveries >= 3
+                            is_permanent_failure(exc) or DEFAULT_RETRY_POLICY.exhausted(deliveries)
                         )
                         if should_dead_letter:
                             await move_to_dead_letter(redis, str(stream_id), fields, exc)
+                        retry_delay = (
+                            1.0
+                            if isinstance(exc, MediaInProgressError)
+                            else DEFAULT_RETRY_POLICY.delay_seconds(deliveries)
+                        )
                         logger.exception(
                             "media_command_failed",
                             extra={
@@ -298,10 +301,11 @@ async def serve() -> None:
                                 "error_type": type(exc).__name__,
                                 "deliveries": deliveries,
                                 "dead_lettered": should_dead_letter,
+                                "next_retry_seconds": (None if should_dead_letter else retry_delay),
                             },
                         )
-                        if isinstance(exc, MediaInProgressError):
-                            await asyncio.sleep(1)
+                        if not should_dead_letter:
+                            await asyncio.sleep(retry_delay)
     finally:
         await openai_client.close()
         await close_redis_client(redis)

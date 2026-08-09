@@ -210,6 +210,16 @@ services:
   publisher:
     <<: *app-common
     command: ["python", "-m", "apps.publisher.main"]
+    environment:
+      <<: *app-environment
+      YOUTUBE_OAUTH_CLIENT_ID: ${YOUTUBE_OAUTH_CLIENT_ID:-}
+      YOUTUBE_OAUTH_CLIENT_SECRET: ${YOUTUBE_OAUTH_CLIENT_SECRET:-}
+      YOUTUBE_OAUTH_REFRESH_TOKEN: ${YOUTUBE_OAUTH_REFRESH_TOKEN:-}
+      YOUTUBE_CATEGORY_ID: ${YOUTUBE_CATEGORY_ID:-28}
+      YOUTUBE_UPLOAD_CHUNK_BYTES: ${YOUTUBE_UPLOAD_CHUNK_BYTES:-8388608}
+      TIKTOK_ACCESS_TOKEN: ${TIKTOK_ACCESS_TOKEN:-}
+      TIKTOK_APP_AUDITED: ${TIKTOK_APP_AUDITED:-false}
+      TIKTOK_UPLOAD_CHUNK_BYTES: ${TIKTOK_UPLOAD_CHUNK_BYTES:-10485760}
 
 volumes:
   postgres-data:

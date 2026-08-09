@@ -60,6 +60,12 @@ class MediaContext:
     video_asset_id: uuid.UUID
     scenes: tuple[SceneContext, ...] = ()
     publication_title: str = ""
+    publication_description: str = ""
+    publication_hashtags: tuple[str, ...] = ()
+    ai_disclosure: str = ""
+    source_confidence_score: float = 85.0
+    factual_safety_score: float = 100.0
+    sensitive_claim_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +129,7 @@ class GeneratedVoiceover:
     model: str
     voice: str
     usage: SpeechUsage = SpeechUsage()
+    license_data: dict[str, object] = field(default_factory=lambda: dict[str, object]())
 
 
 @dataclass(frozen=True, slots=True)

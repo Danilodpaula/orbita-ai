@@ -2,12 +2,12 @@ import json
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal, Protocol, cast
 
 from fastapi import FastAPI, Header, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 
@@ -21,7 +21,15 @@ from packages.contracts.messages import (
 )
 from packages.database.models import OutboxMessage, Script, Topic
 from packages.database.session import database_session_factory
+from packages.domain.enums import Platform
 from packages.observability.logging import configure_logging
+from packages.publication.policy import NoPublicationSlot, PublishingPaused
+from packages.publication.repository import PublicationRepository
+from packages.publication.service import (
+    DuplicatePublicationError,
+    PublicationPlanningService,
+    PublicationQualityError,
+)
 from packages.runtime.streams import (
     EVENTS_STREAM,
     MEDIA_COMMAND_STREAM,
@@ -80,6 +88,49 @@ class MediaRenderCreated(BaseModel):
     command_message_id: uuid.UUID
     correlation_id: uuid.UUID
     duplicate: bool = False
+
+
+class PublicationPlanRequest(BaseModel):
+    media_asset_id: uuid.UUID
+    platforms: list[Literal["youtube", "tiktok"]]
+    earliest_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class PublicationPlanSummary(BaseModel):
+    publication_id: uuid.UUID
+    platform: Literal["youtube", "tiktok"]
+    scheduled_at: datetime
+    scheduling_reason: str
+
+
+class TikTokPublicationConsentRequest(BaseModel):
+    consent_granted: Literal[True]
+    creator_username: str = Field(min_length=1, max_length=64)
+    privacy_level: Literal[
+        "PUBLIC_TO_EVERYONE",
+        "FOLLOWER_OF_CREATOR",
+        "MUTUAL_FOLLOW_FRIENDS",
+        "SELF_ONLY",
+    ]
+    disable_comment: bool = False
+    disable_duet: bool = False
+    disable_stitch: bool = False
+
+
+class PublicationRetryCreated(BaseModel):
+    status: Literal["queued"]
+    publication_id: uuid.UUID
+    duplicate: bool = False
+
+
+class PublicationRetryRepository(Protocol):
+    async def requeue(
+        self,
+        publication_id: uuid.UUID,
+        *,
+        idempotency_key: str,
+        tiktok_consent: dict[str, object] | None,
+    ) -> bool: ...
 
 
 class TrendCandidateSummary(BaseModel):
@@ -381,6 +432,82 @@ async def create_media_render(
         command_stream=MEDIA_COMMAND_STREAM,
         command_message_id=command.message_id,
         correlation_id=correlation_id,
+    )
+
+
+@app.post(
+    "/publications/plan",
+    response_model=list[PublicationPlanSummary],
+    status_code=status.HTTP_201_CREATED,
+    tags=["publications"],
+)
+async def plan_publications(
+    request: PublicationPlanRequest,
+    idempotency_key: Annotated[
+        str,
+        Header(alias="Idempotency-Key", min_length=1, max_length=200),
+    ],
+) -> list[PublicationPlanSummary]:
+    repository = PublicationRepository(database_session_factory())
+    try:
+        context = await repository.load_context(request.media_asset_id)
+        plans = await PublicationPlanningService(repository).plan(
+            context,
+            platforms=tuple(Platform(value) for value in request.platforms),
+            earliest_at=request.earliest_at,
+            idempotency_key=idempotency_key,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (DuplicatePublicationError, PublishingPaused, NoPublicationSlot) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (PublicationQualityError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return [
+        PublicationPlanSummary(
+            publication_id=plan.publication_id,
+            platform=plan.platform.value,
+            scheduled_at=plan.scheduled_at,
+            scheduling_reason=plan.variant.scheduling_reason,
+        )
+        for plan in plans
+    ]
+
+
+@app.post(
+    "/publications/{publication_id}/retry",
+    response_model=PublicationRetryCreated,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["publications"],
+)
+async def retry_publication(
+    publication_id: uuid.UUID,
+    idempotency_key: Annotated[
+        str,
+        Header(alias="Idempotency-Key", min_length=1, max_length=200),
+    ],
+    consent: TikTokPublicationConsentRequest | None = None,
+) -> PublicationRetryCreated:
+    repository = cast(
+        PublicationRetryRepository,
+        PublicationRepository(database_session_factory()),
+    )
+    try:
+        duplicate = await repository.requeue(
+            publication_id,
+            idempotency_key=idempotency_key,
+            tiktok_consent=(consent.model_dump(mode="json") if consent is not None else None),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DuplicatePublicationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return PublicationRetryCreated(
+        status="queued",
+        publication_id=publication_id,
+        duplicate=duplicate,
     )
 
 

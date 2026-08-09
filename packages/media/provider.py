@@ -19,6 +19,7 @@ from packages.media.schemas import (
     TimedWord,
     VisualInspectionBatch,
 )
+from packages.media.voice import built_in_voice_evidence, voice_instructions_with_lexicon
 
 VOICE_DIRECTION = """Fale em português brasileiro para uma única pessoa sentada à sua frente.
 Você não está narrando, anunciando nem apresentando um programa: está contando algo interessante
@@ -116,13 +117,17 @@ class OpenAIMediaProvider:
         idempotency_key: str,
     ) -> GeneratedVoiceover:
         speech_usage = SpeechUsage()
+        voice_instructions = voice_instructions_with_lexicon(
+            self._tts_instructions,
+            context.script,
+        )
         if self._tts_model.startswith("gpt-audio"):
             completion = await self._client.chat.completions.create(
                 model=self._tts_model,
                 modalities=["text", "audio"],
                 audio={"voice": self._tts_voice, "format": "mp3"},
                 messages=[
-                    {"role": "system", "content": self._tts_instructions},
+                    {"role": "system", "content": voice_instructions},
                     {
                         "role": "user",
                         "content": (
@@ -184,7 +189,7 @@ class OpenAIMediaProvider:
             if self._tts_model in {"tts-1", "tts-1-hd"}:
                 speech_arguments["speed"] = self._tts_speed
             else:
-                speech_arguments["instructions"] = self._tts_instructions
+                speech_arguments["instructions"] = voice_instructions
             audio_response = await self._client.audio.speech.create(**speech_arguments)  # type: ignore[arg-type]
             content = audio_response.content
         return GeneratedVoiceover(
@@ -192,6 +197,10 @@ class OpenAIMediaProvider:
             model=self._tts_model,
             voice=self._tts_voice,
             usage=speech_usage,
+            license_data=built_in_voice_evidence(
+                model=self._tts_model,
+                voice=self._tts_voice,
+            ),
         )
 
     async def align_voiceover(

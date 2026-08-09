@@ -1,47 +1,73 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Protocol
 
 from openai import AsyncOpenAI
 
-from packages.research.schemas import ProviderResult, ProviderUsage, ResearchArtifact, TopicContext
+from packages.research.schemas import (
+    ProviderResult,
+    ProviderUsage,
+    ResearchArtifact,
+    ResearchDossier,
+    ScriptPackage,
+    TopicContext,
+)
 
-SYSTEM_INSTRUCTIONS = """Você é o agente editorial do Sinal Futuro, publicação brasileira sobre
-tecnologia, inteligência artificial e internet. Pesquise fatos atuais usando busca na web e
-entregue um pacote editorial verificável em português do Brasil.
+RESEARCH_PROMPT_VERSION = "research-dossier-v4"
+HOOK_SELECTION_PROMPT_VERSION = "hook-selection-script-v1"
+
+RESEARCH_SYSTEM_INSTRUCTIONS = """Você é o agente pesquisador do Sinal Futuro, publicação
+brasileira sobre tecnologia, inteligência artificial e internet. Use busca na web e entregue
+somente um dossiê factual verificável em português do Brasil. Não escreva o roteiro final.
 
 Regras:
-- use fontes independentes e priorize documentação oficial, fontes primárias e veículos confiáveis;
-- inclua somente URLs efetivamente consultadas, com afirmações sustentadas por cada fonte;
-- registre quando cada fonte foi acessada e uma validade conservadora para nova verificação;
+- priorize documentação oficial, fontes primárias e veículos reconhecidos;
+- use fontes independentes e inclua somente URLs efetivamente consultadas;
+- registre título, tipo, publicação, acesso, validade, afirmações e trechos de suporte;
+- cada trecho de suporte deve ter no máximo 25 palavras e sustentar diretamente uma afirmação;
+- use validade conservadora de até 72 horas para notícias e menor para fatos em mudança rápida;
 - identifique contradições materiais e não invente consenso;
-- não transforme especulação em fato;
-- gere três ganchos de no máximo 12 palavras, selecione o mais surpreendente e justifique o ângulo;
-- o gancho deve abrir o roteiro literalmente, entregar tensão ou surpresa no primeiro segundo e
-  ser compreensível sem contexto; nunca comece com saudação, pergunta genérica ou apresentação;
-- escreva um roteiro falado de 50 a 65 segundos. Use frases curtas, voz ativa e uma progressão de
-  descoberta: ruptura, consequência concreta, explicação, contraponto e conclusão memorável;
-- elimine introduções, recapitulações, listas burocráticas e frases que não movam a história;
-- divida o roteiro integralmente em 14 a 18 cenas sequenciais de 2 a 6 segundos; a primeira cena
-  deve durar no máximo 3 segundos e cada corte deve introduzir informação ou emoção nova;
-- cada cena deve indicar visual, texto curto na tela e URLs que sustentam sua narração;
-- scenes.narration deve ser uma partição literal e sequencial de script: copie todas as palavras
-  do roteiro uma única vez, na mesma ordem e com a mesma pontuação, sem resumir ou parafrasear;
-- toda URL usada em factual_claims.evidence_urls ou scenes.evidence_urls deve ser copiada
-  literalmente de sources.url; não use nessas listas nenhuma URL que não esteja também no array
-  sources, nem altere protocolo, parâmetros, fragmentos ou barra final;
-- descreva visuais com um único foco, composição, material/textura e paleta. Prefira gravura,
-  halftone, colagem, bordado, macrofotografia e paisagens conceituais; evite robô genérico,
-  cérebro luminoso, holograma, circuito neon, interface flutuante e 3D plástico;
-- entregue metadados de publicação: título claro, descrição factual, 3 a 8 hashtags únicas e
-  uma declaração transparente de que houve apoio de IA e revisão editorial;
-- mapeie cada afirmação factual relevante para uma ou mais URLs consultadas;
-- reprove o gate quando houver contradição material, baixa confiança ou alegação sensível;
-- expresse pontuações de credibilidade e qualidade editorial na escala de 0 a 100;
-- preserve números, datas e nomes próprios exatamente como sustentados pelas fontes;
-- não inclua recomendações médicas, jurídicas ou financeiras.
+- separe fatos confirmados de inferências; toda inferência deve explicar sua base nas evidências;
+- marque afirmações que exigem corroboração e use dois domínios independentes quando aplicável;
+- extraia em verified_values datas, números e nomes que precisam permanecer idênticos às fontes;
+- extraia em verified_relations sujeito, relação e objeto que precisam estar explícitos nas fontes;
+- classifique acusações, aconselhamento médico, jurídico ou financeiro e tragédias na categoria
+  de risco correspondente;
+- preserve números, datas, nomes e relações entre entidades exatamente como sustentados;
+- gere exatamente três alternativas distintas de gancho, com no máximo 12 palavras cada;
+- os ganchos devem ser compreensíveis sem contexto e não podem inventar fatos além do dossiê;
+- não selecione o gancho vencedor e não escreva cenas, roteiro ou metadados de publicação.
 """
+
+HOOK_SELECTION_SYSTEM_INSTRUCTIONS = """Você é o segundo editor independente do Sinal Futuro.
+Receba um dossiê fechado, avalie exatamente seus três ganchos e produza o pacote final de roteiro.
+Não use busca, conhecimento externo nem qualquer afirmação ausente das fontes fornecidas.
+
+Regras:
+- avalie os três ganchos usando exatamente os textos recebidos;
+- atribua nota e justificativa individual a cada gancho;
+- selecione um único vencedor e registre uma justificativa editorial explícita;
+- o gancho escolhido deve abrir literalmente a primeira cena e o roteiro;
+- escreva um roteiro falado de 50 a 65 segundos, com frases curtas e voz ativa;
+- progrida por ruptura, consequência concreta, explicação, contraponto e conclusão memorável;
+- elimine saudações, recapitulações, listas burocráticas, repetição e promessas enganosas;
+- divida todo o roteiro em 14 a 18 cenas sequenciais de 2 a 6 segundos;
+- a primeira cena deve durar no máximo 3 segundos;
+- scenes.narration deve particionar literalmente o roteiro, sem remover ou repetir palavras;
+- cada cena deve indicar um visual, texto curto e URLs copiadas literalmente do dossiê;
+- descreva visuais com foco único, composição, material ou textura e paleta controlada;
+- gere título, descrição, 3 a 8 hashtags únicas e disclosure transparente de uso de IA;
+- reprove o gate quando houver contradição, baixa confiança ou afirmação sensível;
+- preserve datas, números, nomes e relações exatamente como aparecem nas evidências.
+"""
+
+
+def _stage_idempotency_key(value: str, stage: str) -> str:
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"orbita-research:{stage}:{digest}"
 
 
 class ResearchProvider(Protocol):
@@ -51,6 +77,7 @@ class ResearchProvider(Protocol):
         *,
         minimum_sources: int,
         preferred_sources: int,
+        reference_time: datetime,
         idempotency_key: str,
     ) -> ProviderResult: ...
 
@@ -61,12 +88,16 @@ class OpenAIResearchProvider:
         client: AsyncOpenAI,
         *,
         model: str,
+        hook_selector_model: str,
         max_output_tokens: int,
+        hook_selector_max_output_tokens: int,
         max_web_search_calls: int,
     ) -> None:
         self._client = client
         self._model = model
+        self._hook_selector_model = hook_selector_model
         self._max_output_tokens = max_output_tokens
+        self._hook_selector_max_output_tokens = hook_selector_max_output_tokens
         self._max_web_search_calls = max_web_search_calls
 
     async def research(
@@ -75,50 +106,110 @@ class OpenAIResearchProvider:
         *,
         minimum_sources: int,
         preferred_sources: int,
+        reference_time: datetime,
         idempotency_key: str,
     ) -> ProviderResult:
+        normalized_reference_time = reference_time.astimezone(UTC)
         prompt = (
-            f"Data de referência UTC: {datetime.now(UTC).isoformat()}\n"
+            f"Data de referência UTC: {normalized_reference_time.isoformat()}\n"
             f"Tema: {topic.title}\n"
             f"Descrição inicial: {topic.description or 'não informada'}\n"
             f"Categoria: {topic.category}\n"
             f"Pontuação de tendência: {topic.trend_score}\n"
             f"Pontuação de risco: {topic.risk_score}\n\n"
             f"Use no mínimo {minimum_sources} fontes e tente obter {preferred_sources} fontes "
-            "de domínios distintos. Use uma validade conservadora de até 72 horas para notícias "
-            "e indique prazo menor quando o fato estiver mudando rapidamente."
+            "de domínios distintos."
         )
-        response = await self._client.responses.parse(
+        dossier_response = await self._client.responses.parse(
             model=self._model,
-            instructions=SYSTEM_INSTRUCTIONS,
+            instructions=RESEARCH_SYSTEM_INSTRUCTIONS,
             input=prompt,
-            text_format=ResearchArtifact,
+            text_format=ResearchDossier,
             text={"verbosity": "medium"},
             tools=[{"type": "web_search"}],
             reasoning={"effort": "low"},
             max_output_tokens=self._max_output_tokens,
             max_tool_calls=self._max_web_search_calls,
-            prompt_cache_key="orbita-research-v3",
-            metadata={"topic_id": str(topic.id), "idempotency_key": idempotency_key[:255]},
+            prompt_cache_key=RESEARCH_PROMPT_VERSION,
+            metadata={
+                "topic_id": str(topic.id),
+                "stage": "research_dossier",
+                "idempotency_key": idempotency_key[:255],
+            },
+            extra_headers={"Idempotency-Key": _stage_idempotency_key(idempotency_key, "dossier")},
             store=False,
         )
-        artifact = response.output_parsed
-        if artifact is None:
-            raise RuntimeError("OpenAI response did not contain a parsed research artifact")
-        usage = response.usage
-        if usage is None:
-            raise RuntimeError("OpenAI response did not contain usage information")
+        dossier = dossier_response.output_parsed
+        if dossier is None:
+            raise RuntimeError("OpenAI response did not contain a parsed research dossier")
+        dossier_usage = dossier_response.usage
+        if dossier_usage is None:
+            raise RuntimeError("OpenAI dossier response did not contain usage information")
         web_search_calls = sum(
-            1 for output_item in response.output if output_item.type == "web_search_call"
+            1 for output_item in dossier_response.output if output_item.type == "web_search_call"
+        )
+
+        closed_dossier = json.dumps(
+            dossier.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        script_response = await self._client.responses.parse(
+            model=self._hook_selector_model,
+            instructions=HOOK_SELECTION_SYSTEM_INSTRUCTIONS,
+            input=(
+                "Avalie e transforme somente o dossiê JSON delimitado abaixo.\n"
+                f"<dossie>{closed_dossier}</dossie>"
+            ),
+            text_format=ScriptPackage,
+            text={"verbosity": "medium"},
+            reasoning={"effort": "low"},
+            max_output_tokens=self._hook_selector_max_output_tokens,
+            prompt_cache_key=HOOK_SELECTION_PROMPT_VERSION,
+            metadata={
+                "topic_id": str(topic.id),
+                "stage": "hook_selection_script",
+                "idempotency_key": idempotency_key[:255],
+            },
+            extra_headers={"Idempotency-Key": _stage_idempotency_key(idempotency_key, "script")},
+            store=False,
+        )
+        script_package = script_response.output_parsed
+        if script_package is None:
+            raise RuntimeError("OpenAI response did not contain a parsed script package")
+        script_usage = script_response.usage
+        if script_usage is None:
+            raise RuntimeError("OpenAI script response did not contain usage information")
+
+        artifact = ResearchArtifact.model_validate(
+            {
+                **dossier.model_dump(mode="python"),
+                **script_package.model_dump(mode="python"),
+                "selected_hook": script_package.hook_selection.selected_hook,
+            }
         )
         return ProviderResult(
             artifact=artifact,
-            usage=ProviderUsage(
-                response_id=response.id,
-                request_id=response._request_id,  # pyright: ignore[reportPrivateUsage]
-                model=response.model,
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                web_search_calls=web_search_calls,
+            usages=(
+                ProviderUsage(
+                    operation="research_dossier",
+                    prompt_version=RESEARCH_PROMPT_VERSION,
+                    response_id=dossier_response.id,
+                    request_id=dossier_response._request_id,  # pyright: ignore[reportPrivateUsage]
+                    model=dossier_response.model,
+                    input_tokens=dossier_usage.input_tokens,
+                    output_tokens=dossier_usage.output_tokens,
+                    web_search_calls=web_search_calls,
+                ),
+                ProviderUsage(
+                    operation="hook_selection_script",
+                    prompt_version=HOOK_SELECTION_PROMPT_VERSION,
+                    response_id=script_response.id,
+                    request_id=script_response._request_id,  # pyright: ignore[reportPrivateUsage]
+                    model=script_response.model,
+                    input_tokens=script_usage.input_tokens,
+                    output_tokens=script_usage.output_tokens,
+                    web_search_calls=0,
+                ),
             ),
         )

@@ -2,20 +2,31 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from decimal import Decimal
-from urllib.parse import urlparse
 
 from packages.contracts.messages import MessageEnvelope, ResearchTopicRequested
+from packages.research.editorial import (
+    EditorialAuditReport,
+    EditorialDecision,
+    EditorialThresholds,
+    audit_artifact,
+)
 from packages.research.provider import ResearchProvider
 from packages.research.repository import ResearchPersistenceResult, ResearchRepository
-from packages.research.schemas import ProviderUsage, ResearchArtifact
+from packages.research.schemas import (
+    ProviderCharge,
+    ProviderResult,
+    ProviderUsage,
+    ResearchArtifact,
+)
 
 ONE_MILLION = Decimal(1_000_000)
 
 
 class ResearchQualityError(ValueError):
-    pass
+    def __init__(self, message: str, report: EditorialAuditReport | None = None) -> None:
+        super().__init__(message)
+        self.report = report
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,16 +35,29 @@ class ResearchPricing:
     output_usd_per_million: Decimal
     web_search_usd_per_call: Decimal
     usd_to_brl: Decimal
+    hook_selector_input_usd_per_million: Decimal | None = None
+    hook_selector_output_usd_per_million: Decimal | None = None
 
     def calculate(self, usage: ProviderUsage) -> tuple[Decimal, Decimal]:
+        input_rate = self.input_usd_per_million
+        output_rate = self.output_usd_per_million
+        if usage.operation == "hook_selection_script":
+            if self.hook_selector_input_usd_per_million is not None:
+                input_rate = self.hook_selector_input_usd_per_million
+            if self.hook_selector_output_usd_per_million is not None:
+                output_rate = self.hook_selector_output_usd_per_million
         cost_usd = (
-            Decimal(usage.input_tokens) * self.input_usd_per_million / ONE_MILLION
-            + Decimal(usage.output_tokens) * self.output_usd_per_million / ONE_MILLION
+            Decimal(usage.input_tokens) * input_rate / ONE_MILLION
+            + Decimal(usage.output_tokens) * output_rate / ONE_MILLION
             + Decimal(usage.web_search_calls) * self.web_search_usd_per_call
         )
         return cost_usd.quantize(Decimal("0.000001")), (cost_usd * self.usd_to_brl).quantize(
             Decimal("0.0001")
         )
+
+    def charge(self, usage: ProviderUsage) -> ProviderCharge:
+        cost_usd, cost_brl = self.calculate(usage)
+        return ProviderCharge(usage=usage, cost_usd=cost_usd, cost_brl=cost_brl)
 
 
 class ResearchService:
@@ -51,32 +75,24 @@ class ResearchService:
         self._repository = repository
         self._logger = logger
         self._pricing = pricing
-        self._minimum_quality_score = minimum_quality_score
-        self._minimum_confidence_score = minimum_confidence_score
+        self._thresholds = EditorialThresholds(
+            minimum_quality_score=minimum_quality_score,
+            minimum_confidence_score=minimum_confidence_score,
+        )
 
     def _validate_artifact(
         self,
         artifact: ResearchArtifact,
         minimum_sources: int,
-    ) -> None:
-        domains = {urlparse(source.url).netloc.casefold() for source in artifact.sources}
-        if len(artifact.sources) < minimum_sources or len(domains) < minimum_sources:
-            raise ResearchQualityError("research did not meet the minimum independent sources")
-        if artifact.contradictions_found:
-            raise ResearchQualityError("research found material contradictions")
-        if not artifact.editorial_gate.approved:
-            raise ResearchQualityError("provider editorial gate rejected the artifact")
-        if artifact.quality_score < self._minimum_quality_score:
-            raise ResearchQualityError("research quality score is below the configured minimum")
-        if artifact.editorial_gate.confidence_score < self._minimum_confidence_score:
-            raise ResearchQualityError("factual confidence is below the configured minimum")
-        if any(
-            claim.confidence_score < self._minimum_confidence_score
-            for claim in artifact.factual_claims
-        ):
-            raise ResearchQualityError("one or more factual claims have insufficient confidence")
-        if any(source.valid_until <= datetime.now(UTC) for source in artifact.sources):
-            raise ResearchQualityError("research contains an expired source validity window")
+    ) -> EditorialAuditReport:
+        thresholds = self._thresholds.model_copy(update={"minimum_source_count": minimum_sources})
+        report = audit_artifact(
+            artifact,
+            thresholds=thresholds,
+        )
+        if report.decision == EditorialDecision.REJECT:
+            raise ResearchQualityError("; ".join(report.rejection_reasons), report)
+        return report
 
     async def research(
         self,
@@ -85,35 +101,48 @@ class ResearchService:
         topic = await self._repository.acquire(command)
         if topic is None:
             return ResearchPersistenceResult(script_id=None, duplicate_message=True)
+        provider_result: ProviderResult | None = None
+        charges: tuple[ProviderCharge, ...] = ()
         try:
             provider_result = await self._provider.research(
                 topic,
                 minimum_sources=command.payload.minimum_sources,
                 preferred_sources=command.payload.preferred_sources,
-                idempotency_key=command.idempotency_key,
+                reference_time=command.occurred_at,
+                idempotency_key=str(command.message_id),
             )
-            self._validate_artifact(provider_result.artifact, command.payload.minimum_sources)
-            cost_usd, cost_brl = self._pricing.calculate(provider_result.usage)
+            charges = tuple(self._pricing.charge(usage) for usage in provider_result.usages)
+            audit_report = self._validate_artifact(
+                provider_result.artifact,
+                command.payload.minimum_sources,
+            )
             persistence = await self._repository.persist(
                 command,
                 provider_result,
-                cost_brl=cost_brl,
-                cost_usd=cost_usd,
+                charges=charges,
+                audit_report=audit_report,
             )
+        except ResearchQualityError as exc:
+            if exc.report is not None and provider_result is not None:
+                await self._repository.reject(command, exc.report, provider_result, charges)
+            else:
+                await self._repository.release(command)
+            raise
         except Exception:
             await self._repository.release(command)
             raise
+        total_cost_brl = sum((charge.cost_brl for charge in charges), Decimal(0))
         self._logger.info(
             "research_completed",
             extra={
                 "message_id": str(command.message_id),
                 "topic_id": str(command.payload.topic_id),
                 "source_count": len(persistence.source_ids),
-                "model": provider_result.usage.model,
-                "input_tokens": provider_result.usage.input_tokens,
-                "output_tokens": provider_result.usage.output_tokens,
-                "web_search_calls": provider_result.usage.web_search_calls,
-                "cost_brl": str(cost_brl),
+                "models": [usage.model for usage in provider_result.usages],
+                "input_tokens": sum(usage.input_tokens for usage in provider_result.usages),
+                "output_tokens": sum(usage.output_tokens for usage in provider_result.usages),
+                "web_search_calls": sum(usage.web_search_calls for usage in provider_result.usages),
+                "cost_brl": str(total_cost_brl),
             },
         )
         return persistence

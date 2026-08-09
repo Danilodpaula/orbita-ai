@@ -17,6 +17,7 @@ from packages.media.catalog import (
     inspect_image,
     perceptual_distance,
     render_fallback_visual,
+    visual_originality_score,
 )
 from packages.media.provider import MediaProvider
 from packages.media.renderer import FFmpegRenderer
@@ -31,14 +32,24 @@ from packages.media.schemas import (
     SceneInspection,
     ScenePlan,
     StoredAsset,
+    TimedWord,
 )
 from packages.media.storage import ObjectStorage
 from packages.media.subtitles import (
     aligned_scene_durations,
     build_aligned_srt,
+    controlled_highlight_terms,
     reconcile_script_words,
+    validate_caption_layout,
 )
 from packages.media.visual_identity import THEME, plan_scenes
+from packages.media.voice import segment_voiceover
+from packages.publication.quality import (
+    MediaQualitySignals,
+    PublicationQualityReport,
+    QualityDecision,
+    score_publication_quality,
+)
 
 ONE_MILLION = Decimal(1_000_000)
 MIN_VISUAL_QUALITY_SCORE = 85
@@ -502,6 +513,7 @@ class MediaService:
         context = await self._repository.acquire(command)
         if context is None:
             return MediaPersistenceResult(video_asset_id=None, duplicate_message=True)
+        publication_quality: PublicationQualityReport | None = None
         try:
             await self._storage.ensure_ready()
             await self._repository.reserve_budget(
@@ -536,6 +548,16 @@ class MediaService:
                     )
                     audio_path.write_bytes(voiceover.content)
 
+                normalized_audio_path = directory / "voiceover-normalized.mp3"
+                audio_normalization = await self._renderer.normalize_voiceover(
+                    input_path=audio_path,
+                    output_path=normalized_audio_path,
+                )
+                voiceover = replace(
+                    voiceover,
+                    content=normalized_audio_path.read_bytes(),
+                )
+                audio_path.write_bytes(voiceover.content)
                 source_duration = await self._renderer.probe_duration(audio_path)
                 minimum_voice_duration = command.payload.minimum_duration_seconds * 0.75
                 maximum_voice_duration = command.payload.maximum_duration_seconds * 1.25
@@ -554,11 +576,33 @@ class MediaService:
                 )
                 aligned_words = reconcile_script_words(context.script, observed_words)
                 time_scale = target_duration / source_duration
+                timeline_words = tuple(
+                    TimedWord(
+                        text=word.text,
+                        start_seconds=word.start_seconds * time_scale,
+                        end_seconds=word.end_seconds * time_scale,
+                    )
+                    for word in aligned_words
+                )
+                voice_segments = segment_voiceover(timeline_words)
+                highlight_terms = controlled_highlight_terms(
+                    context.script,
+                    extra_terms=tuple(anchor for plan in plans for anchor in plan.factual_anchors),
+                )
                 subtitle_bytes = build_aligned_srt(
                     aligned_words,
                     time_scale=time_scale,
+                    highlight_terms=highlight_terms,
                 ).encode("utf-8")
                 subtitle_path.write_bytes(subtitle_bytes)
+                caption_report = validate_caption_layout(
+                    subtitle_bytes.decode("utf-8"),
+                    expected_script=context.script,
+                    video_width=command.payload.width,
+                    video_height=command.payload.height,
+                    horizontal_safe_px=THEME.right_safe_px,
+                    bottom_safe_px=THEME.bottom_safe_px,
+                )
                 visuals = await self._resolve_visuals(
                     context,
                     plans,
@@ -604,19 +648,92 @@ class MediaService:
                     output_path=thumbnail_path,
                 )
                 probe = await self._renderer.probe_render(video_path)
-                if (probe.width, probe.height) != (
-                    command.payload.width,
-                    command.payload.height,
-                ):
-                    raise MediaQualityError("render dimensions do not match the request")
-                if probe.video_codec != "h264" or probe.audio_codec != "aac":
-                    raise MediaQualityError("render codecs are not H.264/AAC")
-                if abs(probe.duration_seconds - target_duration) > 0.75:
-                    raise MediaQualityError("render duration differs from the planned timeline")
+                render_analysis = await self._renderer.analyze_render(video_path)
+                inspections = tuple(
+                    visual.inspection
+                    for visual in generated.visuals
+                    if visual.inspection is not None
+                )
+                recent_fingerprints = await self._repository.recent_visual_fingerprints()
+                originality_score = visual_originality_score(
+                    tuple(visual.perceptual_hash for visual in generated.visuals),
+                    recent_fingerprints,
+                )
+                inspection_count = len(inspections)
+                narration_match_ratio = (
+                    sum(inspection.matches_narration for inspection in inspections)
+                    / inspection_count
+                    if inspection_count
+                    else 0.0
+                )
+                unwanted_text_ratio = (
+                    sum(inspection.contains_text_or_gibberish for inspection in inspections)
+                    / inspection_count
+                    if inspection_count
+                    else 1.0
+                )
+                caption_legibility_score = max(
+                    0.0,
+                    100.0 - 20.0 * len(caption_report.reasons),
+                )
+                publication_quality = score_publication_quality(
+                    MediaQualitySignals(
+                        width=probe.width,
+                        height=probe.height,
+                        duration_seconds=probe.duration_seconds,
+                        video_codec=probe.video_codec,
+                        audio_codec=probe.audio_codec,
+                        has_audio=probe.has_audio,
+                        duration_variance_seconds=abs(probe.duration_seconds - target_duration),
+                        black_frame_ratio=render_analysis.black_frame_ratio,
+                        silent_ratio=render_analysis.silent_ratio,
+                        freeze_ratio=render_analysis.freeze_ratio,
+                        detected_scene_changes=render_analysis.detected_scene_changes,
+                        expected_scene_changes=max(len(plans) - 1, 0),
+                        integrated_loudness_lufs=(render_analysis.integrated_loudness_lufs),
+                        true_peak_dbfs=render_analysis.true_peak_dbfs,
+                        caption_zone_clear=(
+                            caption_report.valid
+                            and bool(inspections)
+                            and all(inspection.caption_zone_clear for inspection in inspections)
+                        ),
+                        caption_text_matches_script=caption_report.text_matches_script,
+                        caption_legibility_score=caption_legibility_score,
+                        visual_quality_score=(
+                            sum(item.quality_score for item in inspections) / inspection_count
+                            if inspection_count
+                            else 0
+                        ),
+                        visual_relevance_score=(
+                            sum(item.semantic_relevance_score for item in inspections)
+                            / inspection_count
+                            if inspection_count
+                            else 0
+                        ),
+                        visual_narration_match_ratio=narration_match_ratio,
+                        unwanted_text_scene_ratio=unwanted_text_ratio,
+                        source_confidence_score=context.source_confidence_score,
+                        factual_safety_score=context.factual_safety_score,
+                        sensitive_claim_count=context.sensitive_claim_count,
+                        originality_score=originality_score,
+                        contains_watermark_or_logo=any(
+                            inspection.contains_watermark_or_logo for inspection in inspections
+                        ),
+                    )
+                )
+                if publication_quality.decision != QualityDecision.APPROVE:
+                    raise MediaQualityError(
+                        "final publication gate decided "
+                        f"{publication_quality.decision.value}: "
+                        + "; ".join(publication_quality.reasons)
+                    )
                 video_bytes = video_path.read_bytes()
                 thumbnail_bytes = thumbnail_path.read_bytes()
 
-            prefix = f"topics/{context.topic_id}/scripts/{context.script_id}"
+            prefix = (
+                f"topics/{context.topic_id}/scripts/{context.script_id}/"
+                f"renders/{command.message_id}"
+            )
             upload_payloads: list[tuple[str, bytes, str]] = [
                 (f"{prefix}/voiceover.mp3", generated.voiceover.content, "audio/mpeg"),
                 (f"{prefix}/captions.srt", subtitle_bytes, "application/x-subrip"),
@@ -647,11 +764,24 @@ class MediaService:
                     mime_type="audio/mpeg",
                     checksum_sha256=exact_checksum(generated.voiceover.content),
                     duration_seconds=round(source_duration),
-                    license_data={"origin": "openai-generated", "usage": "owned-project"},
+                    license_data=(
+                        generated.voiceover.license_data
+                        or {
+                            "provider": "unknown",
+                            "voice": generated.voiceover.voice,
+                            "license_basis": "provider-evidence-missing",
+                            "non_imitative": False,
+                        }
+                    ),
                     generation_data={
                         "provider": "openai",
                         "model": generated.voiceover.model,
                         "voice": generated.voiceover.voice,
+                        "approved_script_sha256": exact_checksum(context.script.encode("utf-8")),
+                        "script_preserved": True,
+                        "normalization": audio_normalization.metadata(),
+                        "segments": [segment.metadata() for segment in voice_segments],
+                        "segment_timeline": "final-render",
                         "media_message_id": str(command.message_id),
                     },
                 )
@@ -708,6 +838,9 @@ class MediaService:
                         generation_data={
                             "provider": "orbita",
                             "safe_zone_bottom_px": THEME.bottom_safe_px,
+                            "safe_zone_horizontal_px": THEME.right_safe_px,
+                            "layout_report": caption_report.metadata(),
+                            "highlight_terms": list(highlight_terms),
                             "media_message_id": str(command.message_id),
                         },
                     ),
@@ -745,6 +878,13 @@ class MediaService:
                             "video_codec": probe.video_codec,
                             "audio_codec": probe.audio_codec,
                             "soundtrack": "procedural-rhythmic-orbita-v3",
+                            "soundtrack_ducking": "ffmpeg-sidechaincompress-v1",
+                            "render_quality_analysis": render_analysis.metadata(),
+                            "caption_layout_report": caption_report.metadata(),
+                            "originality_score": originality_score,
+                            "publication_quality_report": publication_quality.model_dump(
+                                mode="json"
+                            ),
                             "media_message_id": str(command.message_id),
                         },
                     ),
@@ -758,8 +898,18 @@ class MediaService:
                 tuple(assets),
                 costs,
             )
-        except Exception:
-            await self._repository.release(command)
+        except Exception as exc:
+            await self._repository.release(
+                command,
+                quality_report=(
+                    publication_quality.model_dump(mode="json")
+                    if publication_quality is not None
+                    else None
+                ),
+                failure_reason=(
+                    str(exc) if publication_quality is not None else type(exc).__name__
+                ),
+            )
             raise
         self._logger.info(
             "media_render_completed",

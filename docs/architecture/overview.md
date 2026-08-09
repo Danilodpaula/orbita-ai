@@ -22,8 +22,12 @@ versioned messages.
 - Producers write `outbox_messages` in the same transaction as business state.
 - Acknowledgement occurs only after database commit.
 - Retries use bounded exponential backoff.
-- Exhausted messages move to a dead-letter stream.
+- Stale pending entries are claimed after restart without resetting their delivery count.
+- Exhausted messages move to a dead-letter stream atomically before acknowledgement.
 - Every envelope carries correlation, causation and trace identifiers.
+
+The recovery, versioning, retention and dead-letter rules are specified in
+[`reliability.md`](reliability.md).
 
 ## Security
 

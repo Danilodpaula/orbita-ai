@@ -23,9 +23,13 @@ from packages.observability.logging import configure_logging
 from packages.research.provider import OpenAIResearchProvider
 from packages.research.repository import ResearchInProgressError, ResearchRepository
 from packages.research.service import ResearchPricing, ResearchQualityError, ResearchService
+from packages.runtime.retry import (
+    DEFAULT_RETRY_POLICY,
+    dead_letter_and_ack,
+    stream_delivery_count,
+)
 from packages.runtime.streams import (
     DEAD_LETTER_STREAM,
-    MESSAGE_FIELD,
     RESEARCH_COMMAND_STREAM,
     close_redis_client,
     message_json_from_stream_fields,
@@ -51,7 +55,9 @@ def build_service(
         OpenAIResearchProvider(
             openai_client,
             model=settings.openai_model,
+            hook_selector_model=(settings.research_hook_selector_model or settings.openai_model),
             max_output_tokens=settings.research_max_output_tokens,
+            hook_selector_max_output_tokens=(settings.research_hook_selector_max_output_tokens),
             max_web_search_calls=settings.research_max_web_search_calls,
         ),
         ResearchRepository(database_session_factory()),
@@ -61,6 +67,12 @@ def build_service(
             output_usd_per_million=settings.openai_output_cost_usd_per_million,
             web_search_usd_per_call=settings.openai_web_search_cost_usd,
             usd_to_brl=settings.openai_usd_to_brl,
+            hook_selector_input_usd_per_million=(
+                settings.research_hook_selector_input_cost_usd_per_million
+            ),
+            hook_selector_output_usd_per_million=(
+                settings.research_hook_selector_output_cost_usd_per_million
+            ),
         ),
         minimum_quality_score=settings.research_min_quality_score,
         minimum_confidence_score=settings.research_min_confidence_score,
@@ -117,17 +129,12 @@ async def acknowledge(client: Redis, stream_id: str) -> None:
 
 
 async def delivery_count(client: Redis, stream_id: str) -> int:
-    entries = await client.xpending_range(  # pyright: ignore[reportUnknownMemberType]
+    return await stream_delivery_count(
+        client,
         RESEARCH_COMMAND_STREAM,
         CONSUMER_GROUP,
-        min=stream_id,
-        max=stream_id,
-        count=1,
+        stream_id,
     )
-    if not entries:
-        return 1
-    value = entries[0].get("times_delivered", 1)
-    return int(value)
 
 
 async def move_to_dead_letter(
@@ -136,17 +143,15 @@ async def move_to_dead_letter(
     fields: Mapping[str, object],
     exc: Exception,
 ) -> None:
-    await client.xadd(  # pyright: ignore[reportUnknownMemberType]
-        DEAD_LETTER_STREAM,
-        {
-            MESSAGE_FIELD: message_json_from_stream_fields(fields),
-            "consumer": CONSUMER_GROUP,
-            "source_stream": RESEARCH_COMMAND_STREAM,
-            "source_stream_id": stream_id,
-            "error_type": type(exc).__name__,
-        },
+    await dead_letter_and_ack(
+        client,
+        dead_letter_stream=DEAD_LETTER_STREAM,
+        source_stream=RESEARCH_COMMAND_STREAM,
+        consumer_group=CONSUMER_GROUP,
+        source_stream_id=stream_id,
+        original_message=message_json_from_stream_fields(fields),
+        error_type=type(exc).__name__,
     )
-    await acknowledge(client, stream_id)
 
 
 def is_permanent_failure(exc: Exception) -> bool:
@@ -207,7 +212,15 @@ async def serve() -> None:
     consumer_name = os.getenv("HOSTNAME", SERVICE_NAME)
     try:
         await ensure_consumer_group(redis)
-        logger.info("service_started", extra={"model": settings.openai_model})
+        logger.info(
+            "service_started",
+            extra={
+                "research_model": settings.openai_model,
+                "hook_selector_model": (
+                    settings.research_hook_selector_model or settings.openai_model
+                ),
+            },
+        )
         while not stop_event.is_set():
             recovered = await claim_stale(redis, consumer_name)
             pending_messages = {stream_id: fields for stream_id, fields in recovered}
@@ -223,10 +236,15 @@ async def serve() -> None:
                     except Exception as exc:
                         deliveries = await delivery_count(redis, str(stream_id))
                         should_dead_letter = not isinstance(exc, ResearchInProgressError) and (
-                            is_permanent_failure(exc) or deliveries >= 3
+                            is_permanent_failure(exc) or DEFAULT_RETRY_POLICY.exhausted(deliveries)
                         )
                         if should_dead_letter:
                             await move_to_dead_letter(redis, str(stream_id), fields, exc)
+                        retry_delay = (
+                            1.0
+                            if isinstance(exc, ResearchInProgressError)
+                            else DEFAULT_RETRY_POLICY.delay_seconds(deliveries)
+                        )
                         logger.exception(
                             "research_command_failed",
                             extra={
@@ -234,10 +252,11 @@ async def serve() -> None:
                                 "error_type": type(exc).__name__,
                                 "deliveries": deliveries,
                                 "dead_lettered": should_dead_letter,
+                                "next_retry_seconds": (None if should_dead_letter else retry_delay),
                             },
                         )
-                        if isinstance(exc, ResearchInProgressError):
-                            await asyncio.sleep(1)
+                        if not should_dead_letter:
+                            await asyncio.sleep(retry_delay)
     finally:
         await openai_client.close()
         await close_redis_client(redis)

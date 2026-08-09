@@ -1,4 +1,4 @@
-from packages.runtime.worker import run
+from packages.runtime.publisher import run
 
 if __name__ == "__main__":
-    run("publisher")
+    run()

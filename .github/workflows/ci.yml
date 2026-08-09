@@ -42,3 +42,14 @@ jobs:
 
       - name: Test
         run: uv run pytest
+
+      - name: Editorial regression
+        run: >-
+          uv run python -m scripts.run_editorial_regression
+          --output .data/editorial-regression.json
+
+      - name: Upload editorial regression report
+        uses: actions/upload-artifact@v4
+        with:
+          name: editorial-regression
+          path: .data/editorial-regression.json

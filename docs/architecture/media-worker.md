@@ -32,16 +32,29 @@ generate bounded assets.
 7. A Portuguese voiceover is generated before paid visual calls so an audio failure cannot
    duplicate an entire scene batch. Its returned transcript must preserve the approved script
    exactly. Long narration receives a five-minute request budget. Post-generation speed defaults
-   to 1.0 to preserve expression. Audio outside the safe 0.75–1.25
-   timeline-adjustment range is rejected before any scene generation.
+   to 1.0 to preserve expression. A controlled pt-BR lexicon is added only to provider
+   instructions; the TTS input remains byte-for-byte the approved script. FFmpeg trims leading
+   and trailing silence, normalizes the voice, measures LUFS/true peak/silence, and the reconciled
+   word timeline is persisted in bounded segments with timestamps and pronunciation metadata.
+   Audio outside the safe 0.75–1.25 timeline-adjustment range is rejected before scene generation.
+   The voice asset records the built-in provider voice, active-terms license basis and an explicit
+   non-imitative flag. Cedar remains the configured default; no real-person voice is referenced.
 8. Whisper supplies timing only. Those timestamps are projected onto the exact approved script,
    restoring punctuation, spelling and numbers. Scene cuts use the same reconciled word timeline,
    so each visual starts with its matching narration. FFmpeg creates a 1080x1920 H.264/AAC
    timeline with scene-aware camera motion, voice presence processing, an original local rhythmic
-   music bed and a separate thumbnail. Captions use phrase-sized groups of up to six words and
-   rebalance one-word orphans before rendering. Caption
-   margins are expressed in ASS play-resolution units so the platform safe zone remains visible.
-9. Scene images, voiceover, subtitles, thumbnail and video are uploaded under stable keys.
+   music bed and a separate thumbnail. Real side-chain compression ducks that bed under speech,
+   and the final mix is normalized again. Captions use phrase-sized groups of up to six words,
+   rebalance one-word orphans and highlight at most one controlled technical term per block.
+   Their text, timing, line estimate and ASS-scaled margins are validated against the approved
+   script and the mobile platform safe zone before publication.
+9. A local final gate measures black frames, silence, frozen sections, edit changes, integrated
+   loudness and true peak from the rendered file. It combines those measurements with caption
+   validation, existing multimodal scene inspections, source/factual safety and perceptual-hash
+   originality. The explainable decision is `approve`, `regenerate` or `reject`. No additional
+   paid model call is made. Failed video assets retain the complete report even when the render is
+   rejected before upload.
+10. Scene images, voiceover, subtitles, thumbnail and video are uploaded under stable keys.
    Asset rows, usage records, cost, `media.ready` and the processed command commit atomically;
    Redis is acknowledged only after that commit.
 
@@ -53,7 +66,8 @@ command.
 
 - `MEDIA_TTS_MODEL`: the production default is the pinned speech-endpoint snapshot
   `gpt-4o-mini-tts-2025-12-15`. This route accepts the approved Cedar voice and style
-  instructions while preserving the supplied script as direct TTS input.
+  instructions while preserving the supplied script as direct TTS input. The local lexicon only
+  augments pronunciation instructions.
 - `MEDIA_TTS_VOICE` and `MEDIA_TTS_SPEED`: default to `cedar` and `1.0`.
 - `MEDIA_TTS_INSTRUCTIONS`: runtime Sinal Futuro voice direction.
 - `MEDIA_IMAGE_MODEL` and `MEDIA_IMAGE_QUALITY`: portrait scene generation settings.
@@ -78,17 +92,18 @@ OpenAI project hard limit remain authoritative.
 Stable keys follow:
 
 ```text
-topics/<topic-id>/scripts/<script-id>/voiceover.mp3
-topics/<topic-id>/scripts/<script-id>/scenes/01.png
-topics/<topic-id>/scripts/<script-id>/scenes/02.png
+topics/<topic-id>/scripts/<script-id>/renders/<message-id>/voiceover.mp3
+topics/<topic-id>/scripts/<script-id>/renders/<message-id>/scenes/01.png
+topics/<topic-id>/scripts/<script-id>/renders/<message-id>/scenes/02.png
 ...
-topics/<topic-id>/scripts/<script-id>/captions.srt
-topics/<topic-id>/scripts/<script-id>/thumbnail.png
-topics/<topic-id>/scripts/<script-id>/video.mp4
+topics/<topic-id>/scripts/<script-id>/renders/<message-id>/captions.srt
+topics/<topic-id>/scripts/<script-id>/renders/<message-id>/thumbnail.png
+topics/<topic-id>/scripts/<script-id>/renders/<message-id>/video.mp4
 ```
 
-Local render intermediates live in a command-scoped temporary directory and are removed when
-the job exits. Catalog objects remain available for provenance; an expired entry is
+The message identifier versions every persisted render, while replaying the same command keeps
+the same object keys. Local render intermediates live in a command-scoped temporary directory
+and are removed when the job exits. Catalog objects remain available for provenance; an expired entry is
 automatically evicted from reuse queries. See
 [`visual-asset-policy.md`](../operations/visual-asset-policy.md).
 
@@ -112,6 +127,12 @@ A successful production smoke requires:
 - origin, license, prompt hash, semantic key, factual brief, perceptual hash, theme and inspection
   evidence per image;
 - a decodable 1080x1920 H.264/AAC video between the command duration bounds;
-- a thumbnail, changing scenes, captions and an audible but subordinate music bed;
+- measured black/silence/freeze ratios, scene-change coverage, approximately -16 LUFS and a safe
+  true peak;
+- exact caption text, no more than one controlled highlight per block and validated mobile
+  safe-zone margins;
+- Cedar voice provenance, non-imitative evidence, timestamped narration segments and a measured
+  normalization report;
+- a thumbnail, changing scenes, captions and a side-chain-ducked subordinate music bed;
 - `media.ready` through the transactional outbox and no pending Redis delivery;
 - visual inspection of rendered frames and audio playback of the final MP4.
