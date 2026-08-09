@@ -71,11 +71,11 @@ class MediaRenderRequested(ContractModel):
     paid_media_approved: bool = False
     storyboard_approved: bool = False
     maximum_provider_cost_usd: Decimal = Field(
-        default=Decimal("0.50"),
+        default=Decimal("3.50"),
         ge=Decimal("0.01"),
-        le=Decimal("0.50"),
+        le=Decimal("3.50"),
     )
-    maximum_generated_images: int = Field(default=1, ge=0, le=1)
+    maximum_generated_images: int = Field(default=12, ge=0, le=12)
 
 
 class MediaReady(ContractModel):

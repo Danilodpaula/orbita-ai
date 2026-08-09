@@ -9,10 +9,11 @@ generate bounded assets.
 1. The pipeline coordinator consumes `script.ready` and records its `processed_messages` marker.
    Automatic paid rendering is disabled by default. An operator queues `media.render.requested`
    through `POST /commands/media-render` with explicit spending and semantic-storyboard approval,
-   a per-video ceiling and at most one newly generated image.
+   a per-video ceiling and at most twelve newly generated scene images.
 2. The media worker validates approval, acquires a PostgreSQL processing lease, verifies object
    storage and atomically reserves budget before making any paid call. The default ceilings are
-   US$ 0.50 per video and US$ 2.00 in rolling 24-hour reservations.
+   US$ 3.50 per video and US$ 3.50 in rolling 24-hour reservations. A full twelve-image package
+   reserves US$ 3.25: US$ 0.20 for voice, US$ 3.00 for images and US$ 0.05 for inspection.
 3. The research artifact retains 14–18 short narration beats, but the media planner compacts them
    into twelve editorial scenes. This keeps average visual dwell time close to five seconds while
    preserving a distinct opener, explanation beats and conclusion. Every scene stores its exact narration span, a concrete
@@ -20,8 +21,9 @@ generate bounded assets.
    storyboard can therefore be reviewed before provider spending. Template selection is
    deterministic and uses the opener, context, list, comparison, data, timeline, map and
    conclusion families.
-4. Each plan is resolved from the reusable visual catalog. At most one missing hero image is
-   generated; remaining gaps use deterministic local editorial cards at zero provider cost.
+4. Each plan is resolved from the reusable visual catalog. Up to twelve missing scene images are
+   generated at high quality; cache hits reduce paid work, and any remaining gaps use
+   deterministic local editorial cards at zero provider cost.
 5. Local image validation checks decoding, minimum dimensions, aspect ratio and caption-zone
    contrast. A single batched model inspection then checks unwanted text, gibberish, logos,
    watermarks, recognizable people, protected characters, content safety and semantic relevance
@@ -79,7 +81,7 @@ command.
   approval.
 - `MEDIA_DAILY_BUDGET_USD`, `MEDIA_PER_VIDEO_BUDGET_USD` and reservation settings: hard preflight
   ceilings evaluated before provider calls.
-- `MEDIA_MAX_GENERATED_IMAGES`: hard upper bound of one new image per video.
+- `MEDIA_MAX_GENERATED_IMAGES`: hard upper bound of twelve new images per video.
 - `MEDIA_*_COST_*` and `MEDIA_USD_TO_BRL`: operational accounting rates.
 
 Every approved command first creates a conservative `media_budget_reservation` usage row. Every

@@ -34,7 +34,7 @@ inspect why a topic was selected.
 The scheduler records `script.ready` but does not create paid media work unless the owner enables
 automatic rendering. Normally an operator submits `media.render.requested` through the control
 plane. Its additive approval fields require explicit paid-media and semantic-storyboard approval,
-cap provider cost at US$ 0.50 and cap newly generated images at one. `media.ready` identifies the
+cap provider cost at US$ 3.50 and cap newly generated images at twelve. `media.ready` identifies the
 final video
 `MediaAsset` and carries its SHA-256 checksum; voiceover, source image and subtitles remain
 associated with the same script in PostgreSQL.

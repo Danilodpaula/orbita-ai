@@ -70,12 +70,12 @@ class Settings(BaseSettings):
     media_similarity_distance: int = 3
     media_usd_to_brl: Decimal = Decimal("5.10")
     media_automatic_render_enabled: bool = False
-    media_daily_budget_usd: Decimal = Decimal("2.00")
-    media_per_video_budget_usd: Decimal = Decimal("0.50")
+    media_daily_budget_usd: Decimal = Decimal("3.50")
+    media_per_video_budget_usd: Decimal = Decimal("3.50")
     media_voice_reservation_usd: Decimal = Decimal("0.20")
     media_image_reservation_usd: Decimal = Decimal("0.25")
     media_inspection_reservation_usd: Decimal = Decimal("0.05")
-    media_max_generated_images: int = 1
+    media_max_generated_images: int = 12
     media_ffmpeg_path: str = "ffmpeg"
     media_ffprobe_path: str = "ffprobe"
     s3_auto_create_bucket: bool = True

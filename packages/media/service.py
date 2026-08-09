@@ -86,12 +86,12 @@ class MediaService:
         image_concurrency: int = 2,
         cache_retention_days: int = 30,
         similarity_distance: int = 3,
-        daily_budget_usd: Decimal = Decimal("2.00"),
-        per_video_budget_usd: Decimal = Decimal("0.50"),
+        daily_budget_usd: Decimal = Decimal("3.50"),
+        per_video_budget_usd: Decimal = Decimal("3.50"),
         voice_reservation_usd: Decimal = Decimal("0.20"),
         image_reservation_usd: Decimal = Decimal("0.25"),
         inspection_reservation_usd: Decimal = Decimal("0.05"),
-        maximum_generated_images: int = 1,
+        maximum_generated_images: int = 12,
     ) -> None:
         self._provider = provider
         self._repository = repository
@@ -116,7 +116,7 @@ class MediaService:
         self._voice_reservation_usd = voice_reservation_usd
         self._image_reservation_usd = image_reservation_usd
         self._inspection_reservation_usd = inspection_reservation_usd
-        self._maximum_generated_images = max(0, min(maximum_generated_images, 1))
+        self._maximum_generated_images = max(0, min(maximum_generated_images, 12))
 
     def calculate_costs(self, script: str, generated: GeneratedMedia) -> MediaCosts:
         speech = generated.voiceover.usage

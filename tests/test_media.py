@@ -732,7 +732,7 @@ def build_service(
     provider_instance: FakeProvider | None = None,
     storage: FakeStorage | None = None,
     renderer: FakeRenderer | None = None,
-    per_video_budget_usd: Decimal = Decimal("0.50"),
+    per_video_budget_usd: Decimal = Decimal("3.50"),
 ):
     repository = FakeRepository(context)
     provider_instance = provider_instance or FakeProvider()
@@ -774,7 +774,7 @@ async def test_media_service_renders_multiscene_package_with_thumbnail() -> None
     assert renderer.scene_count == 12
     assert renderer.adjusted_tempo is None
     assert renderer.normalized is True
-    assert repository.reservations == [Decimal("0.50")]
+    assert repository.reservations == [Decimal("3.25")]
     assert len(repository.persisted_assets) == 16
     assert len(storage.uploads) == 16
     assert {asset.media_type for asset in repository.persisted_assets} == set(MediaType)
@@ -798,13 +798,17 @@ async def test_media_service_renders_multiscene_package_with_thumbnail() -> None
 
 
 @pytest.mark.asyncio
-async def test_media_service_keeps_provider_failure_inside_single_image_budget() -> None:
+async def test_media_service_keeps_one_provider_failure_inside_twelve_image_budget() -> None:
     class FailingImageProvider(FakeProvider):
         async def generate_visual(self, context, plan, *, idempotency_key: str):
-            raise ConnectionError("image provider unavailable")
-
-        async def inspect_visuals(self, visuals, *, idempotency_key: str):
-            raise AssertionError("local fallback scenes must not require remote inspection")
+            if plan.position == 1:
+                self.visual_calls += 1
+                raise ConnectionError("image provider unavailable")
+            return await super().generate_visual(
+                context,
+                plan,
+                idempotency_key=idempotency_key,
+            )
 
     context = media_context()
     service, repository, _, _, renderer = build_service(
@@ -817,9 +821,7 @@ async def test_media_service_keeps_provider_failure_inside_single_image_budget()
     assert renderer.scene_count == 12
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
     assert sum(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images) == 1
-    assert (
-        sum(asset.generation_data["model"] == "orbita-editorial-card-v2" for asset in images) == 11
-    )
+    assert sum(asset.generation_data["model"] == "gpt-image-2" for asset in images) == 11
 
 
 @pytest.mark.asyncio
@@ -864,7 +866,7 @@ async def test_media_service_rejects_irrelevant_visual_without_paid_retry() -> N
 
     await service.render(media_command(context))
 
-    assert provider.visual_calls == 1
+    assert provider.visual_calls == 12
     assert provider.inspection_calls == 1
     assert renderer.scene_count == 12
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
@@ -946,7 +948,7 @@ async def test_media_service_blocks_estimate_above_runtime_budget() -> None:
     context = media_context()
     service, repository, provider, _, _ = build_service(
         context,
-        per_video_budget_usd=Decimal("0.49"),
+        per_video_budget_usd=Decimal("3.24"),
     )
 
     with pytest.raises(MediaBudgetExceeded):

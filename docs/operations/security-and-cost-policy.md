@@ -21,8 +21,9 @@ This policy applies to the ORBITA AI MVP and the Sinal Futuro operation.
 - Automatic media rendering is disabled by default. Paid media requires an explicit approved
   command, an approved semantic storyboard, object-storage readiness, an acquired PostgreSQL
   lease and a budget reservation.
-- Media ceilings default to US$ 0.50 per video, US$ 2.00 per rolling 24 hours and one newly
-  generated image. Lower command ceilings always win over runtime configuration.
+- Media ceilings default to US$ 3.50 per video, US$ 3.50 per rolling 24 hours and up to twelve
+  newly generated scene images. A full package reserves US$ 3.25 before provider calls, and lower
+  command ceilings always win over runtime configuration.
 - Retries after a provider success must reuse stable idempotency keys and must be investigated when
   the provider invoice differs from `usage_records`.
 - New paid providers, model-quality upgrades or expected monthly cost increases require an entry in
