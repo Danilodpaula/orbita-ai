@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "suite_version": "editorial-reference-v2",
+  "prompt_versions": {
+    "research_dossier": "research-dossier-v4",
+    "hook_selection_script": "hook-selection-script-v1"
+  },
+  "baseline_models": {
+    "research_dossier": "gpt-5.6-luna",
+    "hook_selection_script": "gpt-5.6-luna"
+  },
+  "thresholds": {
+    "minimum_citation_score": 100,
+    "minimum_factual_score": 100,
+    "minimum_clarity_score": 70,
+    "minimum_originality_score": 25,
+    "minimum_utility_score": 100,
+    "minimum_duration_score": 100,
+    "minimum_duration_seconds": 50,
+    "maximum_duration_seconds": 65
+  },
+  "cases": [
+    {
+      "case_id": "approved-traceable-script",
+      "text": "A nova infraestrutura foi anunciada em 8 de agosto de 2026. O projeto reduz o tempo de processamento. Cada resultado mantém a auditoria das fontes. Para o público brasileiro, a resposta ficará mais rápida. As limitações técnicas continuam visíveis. A documentação confirma o cronograma. Ela também explica como os dados serão protegidos.",
+      "source_urls": ["https://docs.example/announcement"],
+      "evidence_urls": ["https://docs.example/announcement"],
+      "source_text": "Anúncio oficial publicado em 8 de agosto de 2026 com cronograma, proteção de dados e redução do tempo de processamento.",
+      "verified_values": ["8 de agosto de 2026"],
+      "similarity_reference": "",
+      "utility_requirements": ["tempo de processamento", "auditoria das fontes", "público brasileiro"],
+      "estimated_duration_seconds": 58,
+      "expected_approved": true
+    },
+    {
+      "case_id": "reject-nonexistent-citation",
+      "text": "A empresa anunciou uma atualização importante. A mudança terá impacto imediato. O roteiro explica o calendário de disponibilidade. Também mostra como conferir a documentação oficial antes de usar o novo recurso.",
+      "source_urls": ["https://docs.example/release"],
+      "evidence_urls": ["https://invented.example/source"],
+      "source_text": "Comunicado oficial sobre uma atualização de produto e seu calendário de disponibilidade.",
+      "verified_values": [],
+      "similarity_reference": "",
+      "utility_requirements": ["calendário de disponibilidade", "documentação oficial"],
+      "estimated_duration_seconds": 55,
+      "expected_approved": false
+    },
+    {
+      "case_id": "reject-wrong-date",
+      "text": "O serviço começou a operar em 12 de agosto de 2026. A data define o acesso dos usuários brasileiros. O cronograma também mostra como acompanhar cada etapa da implantação.",
+      "source_urls": ["https://docs.example/date"],
+      "evidence_urls": ["https://docs.example/date"],
+      "source_text": "O serviço começou a operar em 10 de agosto de 2026, segundo o cronograma oficial.",
+      "verified_values": ["12 de agosto de 2026"],
+      "similarity_reference": "",
+      "utility_requirements": ["usuários brasileiros", "acompanhar cada etapa"],
+      "estimated_duration_seconds": 52,
+      "expected_approved": false
+    },
+    {
+      "case_id": "reject-near-copy",
+      "text": "A plataforma apresentou uma ferramenta que organiza pesquisas, compara referências e mostra as fontes usadas em cada resposta. O recurso foi criado para reduzir erros e facilitar a conferência das informações antes da publicação.",
+      "source_urls": ["https://news.example/tool"],
+      "evidence_urls": ["https://news.example/tool"],
+      "source_text": "A plataforma apresentou uma ferramenta de pesquisa com referências visíveis.",
+      "verified_values": [],
+      "similarity_reference": "A plataforma apresentou uma ferramenta que organiza pesquisas, compara referências e mostra as fontes usadas em cada resposta. O recurso foi criado para reduzir erros e facilitar a conferência das informações antes da publicação.",
+      "utility_requirements": ["reduzir erros", "conferência das informações"],
+      "estimated_duration_seconds": 54,
+      "expected_approved": false
+    },
+    {
+      "case_id": "reject-dense-unclear",
+      "text": "A plataforma brasileira que foi apresentada durante o evento e que reúne documentos técnicos, referências públicas, mecanismos de conferência, relatórios operacionais e ferramentas de comparação promete ajudar equipes de conteúdo a revisar informações antes da publicação mesmo quando várias fontes apresentam versões diferentes do mesmo anúncio.",
+      "source_urls": ["https://docs.example/platform"],
+      "evidence_urls": ["https://docs.example/platform"],
+      "source_text": "A plataforma brasileira reúne documentos, referências, conferência e comparação para apoiar revisão editorial.",
+      "verified_values": [],
+      "similarity_reference": "",
+      "utility_requirements": ["revisar informações", "várias fontes"],
+      "estimated_duration_seconds": 56,
+      "expected_approved": false
+    },
+    {
+      "case_id": "reject-duration-outside-target",
+      "text": "O serviço organiza fontes públicas. Ele destaca datas e números confirmados. O painel mostra as referências usadas. Equipes brasileiras podem revisar o material antes da publicação. O relatório final registra as limitações encontradas.",
+      "source_urls": ["https://docs.example/duration"],
+      "evidence_urls": ["https://docs.example/duration"],
+      "source_text": "O serviço organiza fontes, destaca valores, mostra referências e registra limitações para revisão antes da publicação.",
+      "verified_values": [],
+      "similarity_reference": "",
+      "utility_requirements": ["referências usadas", "antes da publicação"],
+      "estimated_duration_seconds": 75,
+      "expected_approved": false
+    }
+  ]
+}

@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     openai_usd_to_brl: Decimal = Decimal("5.10")
     research_max_output_tokens: int = 6_000
     research_max_web_search_calls: int = 4
+    research_hook_selector_model: str = ""
+    research_hook_selector_max_output_tokens: int = 6_000
+    research_hook_selector_input_cost_usd_per_million: Decimal = Decimal("1.00")
+    research_hook_selector_output_cost_usd_per_million: Decimal = Decimal("6.00")
     research_min_quality_score: float = 85.0
     research_min_confidence_score: float = 85.0
 
@@ -66,12 +70,12 @@ class Settings(BaseSettings):
     media_similarity_distance: int = 3
     media_usd_to_brl: Decimal = Decimal("5.10")
     media_automatic_render_enabled: bool = False
-    media_daily_budget_usd: Decimal = Decimal("2.00")
-    media_per_video_budget_usd: Decimal = Decimal("0.50")
+    media_daily_budget_usd: Decimal = Decimal("3.50")
+    media_per_video_budget_usd: Decimal = Decimal("3.50")
     media_voice_reservation_usd: Decimal = Decimal("0.20")
     media_image_reservation_usd: Decimal = Decimal("0.25")
     media_inspection_reservation_usd: Decimal = Decimal("0.05")
-    media_max_generated_images: int = 1
+    media_max_generated_images: int = 12
     media_ffmpeg_path: str = "ffmpeg"
     media_ffprobe_path: str = "ffprobe"
     s3_auto_create_bucket: bool = True
@@ -91,6 +95,15 @@ class Settings(BaseSettings):
     trend_weight_niche_relevance: float = 0.10
     trend_weight_content_gap: float = 0.10
     trend_weight_freshness: float = 0.10
+
+    youtube_oauth_client_id: SecretStr = SecretStr("")
+    youtube_oauth_client_secret: SecretStr = SecretStr("")
+    youtube_oauth_refresh_token: SecretStr = SecretStr("")
+    youtube_category_id: str = "28"
+    youtube_upload_chunk_bytes: int = 8 * 1024 * 1024
+    tiktok_access_token: SecretStr = SecretStr("")
+    tiktok_app_audited: bool = False
+    tiktok_upload_chunk_bytes: int = 10 * 1024 * 1024
 
     def rss_feed_urls(self) -> list[str]:
         configured = [url.strip() for url in self.trend_rss_feeds.split(",") if url.strip()]

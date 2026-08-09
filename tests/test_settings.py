@@ -24,7 +24,7 @@ def test_media_spending_is_manual_and_bounded_by_default() -> None:
     settings = Settings(_env_file=None)
 
     assert settings.media_automatic_render_enabled is False
-    assert str(settings.media_per_video_budget_usd) == "0.50"
-    assert str(settings.media_daily_budget_usd) == "2.00"
-    assert settings.media_max_generated_images == 1
+    assert str(settings.media_per_video_budget_usd) == "3.50"
+    assert str(settings.media_daily_budget_usd) == "3.50"
+    assert settings.media_max_generated_images == 12
     assert settings.media_tts_speed == 1.0

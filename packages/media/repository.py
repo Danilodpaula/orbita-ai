@@ -72,6 +72,49 @@ def _publication_title(gate_result: dict[str, Any]) -> str:
     return str(cast(dict[str, object], metadata).get("title") or "")
 
 
+def _publication_metadata(gate_result: dict[str, Any]) -> dict[str, object]:
+    metadata = gate_result.get("publication_metadata")
+    return cast(dict[str, object], metadata) if isinstance(metadata, dict) else {}
+
+
+def _source_confidence(gate_result: dict[str, Any]) -> float:
+    audit = gate_result.get("deterministic_editorial_audit")
+    if isinstance(audit, dict):
+        value = cast(dict[str, object], audit).get("confidence_score")
+        if isinstance(value, int | float):
+            return float(value)
+    provider_gate = gate_result.get("editorial_gate")
+    if isinstance(provider_gate, dict):
+        value = cast(dict[str, object], provider_gate).get("confidence_score")
+        if isinstance(value, int | float):
+            return float(value)
+    return 85.0
+
+
+def _factual_safety(gate_result: dict[str, Any]) -> tuple[float, int]:
+    scores: list[float] = []
+    audit = gate_result.get("deterministic_editorial_audit")
+    if isinstance(audit, dict):
+        audit_values = cast(dict[str, object], audit)
+        for field in ("factual_score", "safety_score"):
+            value = audit_values.get(field)
+            if isinstance(value, int | float):
+                scores.append(float(value))
+    sensitive_claims = 0
+    claims = gate_result.get("factual_claims")
+    if isinstance(claims, list):
+        for raw_claim in cast(list[object], claims):
+            if not isinstance(raw_claim, dict):
+                continue
+            claim = cast(dict[str, object], raw_claim)
+            if claim.get("sensitive") is True or claim.get("risk_category") not in {
+                None,
+                "none",
+            }:
+                sensitive_claims += 1
+    return (min(scores) if scores else 100.0, sensitive_claims)
+
+
 class MediaInProgressError(RuntimeError):
     pass
 
@@ -152,6 +195,9 @@ class MediaRepository:
                 "media_message_id": command_id,
                 "media_started_at": now.isoformat(),
             }
+            publication_metadata = _publication_metadata(script.gate_result)
+            hashtags = publication_metadata.get("hashtags")
+            factual_safety_score, sensitive_claim_count = _factual_safety(script.gate_result)
             return MediaContext(
                 topic_id=topic.id,
                 topic_title=topic.title,
@@ -161,6 +207,16 @@ class MediaRepository:
                 video_asset_id=video.id,
                 scenes=_scene_contexts(script.gate_result),
                 publication_title=_publication_title(script.gate_result),
+                publication_description=str(publication_metadata.get("description") or ""),
+                publication_hashtags=(
+                    tuple(str(value) for value in cast(list[object], hashtags))
+                    if isinstance(hashtags, list)
+                    else ()
+                ),
+                ai_disclosure=str(publication_metadata.get("ai_disclosure") or ""),
+                source_confidence_score=_source_confidence(script.gate_result),
+                factual_safety_score=factual_safety_score,
+                sensitive_claim_count=sensitive_claim_count,
             )
 
     async def find_cached_visuals(
@@ -297,7 +353,13 @@ class MediaRepository:
             if isinstance(value := asset.generation_data.get("perceptual_hash"), str) and value
         )
 
-    async def release(self, command: MessageEnvelope[MediaRenderRequested]) -> None:
+    async def release(
+        self,
+        command: MessageEnvelope[MediaRenderRequested],
+        *,
+        quality_report: dict[str, object] | None = None,
+        failure_reason: str | None = None,
+    ) -> None:
         async with self._session_factory() as session, session.begin():
             video = await session.scalar(
                 select(MediaAsset)
@@ -313,11 +375,16 @@ class MediaRepository:
             ):
                 return
             video.status = MediaStatus.FAILED
-            video.generation_data = {
+            generation_data = {
                 key: value
                 for key, value in (video.generation_data or {}).items()
                 if key != "media_started_at"
             }
+            if quality_report is not None:
+                generation_data["publication_quality_report"] = quality_report
+            if failure_reason:
+                generation_data["last_quality_error"] = failure_reason[:1_000]
+            video.generation_data = generation_data
 
     async def persist(
         self,

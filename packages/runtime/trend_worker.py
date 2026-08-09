@@ -13,7 +13,13 @@ from redis.exceptions import ResponseError
 from packages.contracts.messages import MessageEnvelope, MessageType, TrendScanRequested
 from packages.database.session import database_session_factory
 from packages.observability.logging import configure_logging
+from packages.runtime.retry import (
+    DEFAULT_RETRY_POLICY,
+    dead_letter_and_ack,
+    stream_delivery_count,
+)
 from packages.runtime.streams import (
+    DEAD_LETTER_STREAM,
     TREND_COMMAND_STREAM,
     close_redis_client,
     message_json_from_stream_fields,
@@ -91,18 +97,6 @@ async def read_commands(client: Redis, consumer_name: str) -> StreamResponse:
     )
 
 
-async def read_owned_pending(client: Redis, consumer_name: str) -> StreamResponse:
-    return cast(
-        StreamResponse,
-        await client.xreadgroup(  # pyright: ignore[reportUnknownMemberType]
-            groupname=CONSUMER_GROUP,
-            consumername=consumer_name,
-            streams={TREND_COMMAND_STREAM: "0"},
-            count=READ_COUNT,
-        ),
-    )
-
-
 async def claim_stale(client: Redis, consumer_name: str) -> list[tuple[str, dict[str, object]]]:
     response = cast(
         tuple[str, list[tuple[str, dict[str, object]]], list[str]],
@@ -124,6 +118,36 @@ async def acknowledge(client: Redis, stream_id: str) -> None:
         CONSUMER_GROUP,
         stream_id,
     )
+
+
+async def delivery_count(client: Redis, stream_id: str) -> int:
+    return await stream_delivery_count(
+        client,
+        TREND_COMMAND_STREAM,
+        CONSUMER_GROUP,
+        stream_id,
+    )
+
+
+async def move_to_dead_letter(
+    client: Redis,
+    stream_id: str,
+    fields: Mapping[str, object],
+    exc: Exception,
+) -> None:
+    await dead_letter_and_ack(
+        client,
+        dead_letter_stream=DEAD_LETTER_STREAM,
+        source_stream=TREND_COMMAND_STREAM,
+        consumer_group=CONSUMER_GROUP,
+        source_stream_id=stream_id,
+        original_message=message_json_from_stream_fields(fields),
+        error_type=type(exc).__name__,
+    )
+
+
+def is_permanent_failure(exc: Exception) -> bool:
+    return isinstance(exc, (LookupError, ValueError))
 
 
 async def handle_command(
@@ -181,13 +205,9 @@ async def serve() -> None:
         logger.info("service_started", extra={"collectors": len(build_collectors(settings))})
         while not stop_event.is_set():
             recovered = await claim_stale(client, consumer_name)
-            pending_batches = await read_owned_pending(client, consumer_name)
-            pending_messages = {stream_id: fields for stream_id, fields in recovered}
-            for _, messages in pending_batches:
-                pending_messages.update(messages)
             batches = (
-                [(TREND_COMMAND_STREAM, list(pending_messages.items()))]
-                if pending_messages
+                [(TREND_COMMAND_STREAM, recovered)]
+                if recovered
                 else await read_commands(client, consumer_name)
             )
             for _, messages in batches:
@@ -195,11 +215,28 @@ async def serve() -> None:
                     try:
                         await handle_command(client, service, logger, str(stream_id), fields)
                     except Exception as exc:
+                        deliveries = await delivery_count(client, str(stream_id))
+                        should_dead_letter = is_permanent_failure(
+                            exc
+                        ) or DEFAULT_RETRY_POLICY.exhausted(deliveries)
+                        if should_dead_letter:
+                            await move_to_dead_letter(client, str(stream_id), fields, exc)
                         logger.exception(
                             "trend_command_failed",
-                            extra={"stream_id": str(stream_id), "error_type": type(exc).__name__},
+                            extra={
+                                "stream_id": str(stream_id),
+                                "error_type": type(exc).__name__,
+                                "deliveries": deliveries,
+                                "dead_lettered": should_dead_letter,
+                                "next_retry_seconds": (
+                                    None
+                                    if should_dead_letter
+                                    else DEFAULT_RETRY_POLICY.delay_seconds(deliveries)
+                                ),
+                            },
                         )
-                        await asyncio.sleep(1)
+                        if not should_dead_letter:
+                            await asyncio.sleep(DEFAULT_RETRY_POLICY.delay_seconds(deliveries))
     finally:
         await close_redis_client(client)
         logger.info("service_stopped")

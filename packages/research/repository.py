@@ -25,7 +25,8 @@ from packages.database.models import (
     UsageRecord,
 )
 from packages.domain.enums import ScriptStatus, TopicStatus
-from packages.research.schemas import ProviderResult, TopicContext
+from packages.research.editorial import EditorialAuditReport
+from packages.research.schemas import ProviderCharge, ProviderResult, TopicContext
 
 CONSUMER_NAME = "research-agent"
 LEASE_DURATION = timedelta(minutes=5)
@@ -40,6 +41,64 @@ class ResearchPersistenceResult:
     script_id: uuid.UUID | None
     source_ids: tuple[uuid.UUID, ...] = ()
     duplicate_message: bool = False
+
+
+def _provider_calls(
+    result: ProviderResult,
+    charges: tuple[ProviderCharge, ...],
+) -> list[dict[str, object]]:
+    costs = {charge.usage.response_id: charge for charge in charges}
+    return [
+        {
+            "operation": usage.operation,
+            "prompt_version": usage.prompt_version,
+            "model": usage.model,
+            "response_id": usage.response_id,
+            "request_id": usage.request_id,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "web_search_calls": usage.web_search_calls,
+            "cost_usd": str(costs[usage.response_id].cost_usd),
+            "cost_brl": str(costs[usage.response_id].cost_brl),
+        }
+        for usage in result.usages
+    ]
+
+
+def _usage_record(topic_id: uuid.UUID, charge: ProviderCharge) -> UsageRecord:
+    usage = charge.usage
+    return UsageRecord(
+        id=uuid.uuid4(),
+        topic_id=topic_id,
+        provider="openai",
+        operation=usage.operation,
+        quantity=Decimal(usage.total_tokens),
+        unit="tokens",
+        cost_brl=charge.cost_brl,
+        occurred_at=datetime.now(UTC),
+        extra_data={
+            "prompt_version": usage.prompt_version,
+            "model": usage.model,
+            "response_id": usage.response_id,
+            "request_id": usage.request_id,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "web_search_calls": usage.web_search_calls,
+            "cost_usd": str(charge.cost_usd),
+        },
+    )
+
+
+def _research_dossier(result: ProviderResult) -> dict[str, object]:
+    artifact = result.artifact
+    return {
+        "summary": artifact.summary,
+        "sources": [source.model_dump(mode="json") for source in artifact.sources],
+        "contradictions_found": artifact.contradictions_found,
+        "contradiction_notes": artifact.contradiction_notes,
+        "factual_claims": [claim.model_dump(mode="json") for claim in artifact.factual_claims],
+        "hooks": [hook.model_dump(mode="json") for hook in artifact.hooks],
+    }
 
 
 class ResearchRepository:
@@ -104,13 +163,53 @@ class ResearchRepository:
                 if key not in {"research_message_id", "research_started_at"}
             }
 
+    async def reject(
+        self,
+        command: MessageEnvelope[ResearchTopicRequested],
+        report: EditorialAuditReport,
+        result: ProviderResult,
+        charges: tuple[ProviderCharge, ...],
+    ) -> None:
+        async with self._session_factory() as session, session.begin():
+            processed = await session.get(
+                ProcessedMessage,
+                {"message_id": command.message_id, "consumer": CONSUMER_NAME},
+            )
+            if processed is not None:
+                return
+            topic = await session.get(Topic, command.payload.topic_id, with_for_update=True)
+            if topic is None:
+                raise LookupError(f"topic {command.payload.topic_id} does not exist")
+            topic.status = TopicStatus.REJECTED
+            rejection_payload = report.model_dump(mode="json")
+            rejection_payload.update(
+                {
+                    "provider_calls": _provider_calls(result, charges),
+                    "hook_selection": result.artifact.hook_selection.model_dump(mode="json"),
+                    "research_dossier": _research_dossier(result),
+                }
+            )
+            topic.extra_data = {
+                **{
+                    key: value
+                    for key, value in topic.extra_data.items()
+                    if key not in {"research_message_id", "research_started_at"}
+                },
+                "last_research_rejection": rejection_payload,
+                "last_research_rejection_at": datetime.now(UTC).isoformat(),
+            }
+            for charge in charges:
+                session.add(_usage_record(topic.id, charge))
+            topic.accumulated_cost_brl += sum((charge.cost_brl for charge in charges), Decimal(0))
+            session.add(ProcessedMessage(message_id=command.message_id, consumer=CONSUMER_NAME))
+
     async def persist(
         self,
         command: MessageEnvelope[ResearchTopicRequested],
         result: ProviderResult,
         *,
-        cost_brl: Decimal,
-        cost_usd: Decimal,
+        charges: tuple[ProviderCharge, ...],
+        audit_report: EditorialAuditReport,
     ) -> ResearchPersistenceResult:
         async with self._session_factory() as session, session.begin():
             processed = await session.get(
@@ -156,6 +255,14 @@ class ResearchRepository:
                                 "valid_until": researched_source.valid_until.isoformat(),
                             }
                             for claim in researched_source.claims
+                        ]
+                        + [
+                            {
+                                "supporting_excerpt": excerpt,
+                                "accessed_at": researched_source.accessed_at.isoformat(),
+                                "valid_until": researched_source.valid_until.isoformat(),
+                            }
+                            for excerpt in researched_source.supporting_excerpts
                         ],
                     )
                     session.add(source)
@@ -183,38 +290,23 @@ class ResearchRepository:
                     ],
                     "hooks": [hook.model_dump(mode="json") for hook in result.artifact.hooks],
                     "selected_hook": result.artifact.selected_hook,
+                    "hook_selection": result.artifact.hook_selection.model_dump(mode="json"),
                     "scenes": [scene.model_dump(mode="json") for scene in result.artifact.scenes],
                     "publication_metadata": result.artifact.publication_metadata.model_dump(
                         mode="json"
                     ),
                     "editorial_gate": result.artifact.editorial_gate.model_dump(mode="json"),
-                    "provider_response_id": result.usage.response_id,
+                    "deterministic_editorial_audit": audit_report.model_dump(mode="json"),
+                    "research_dossier": _research_dossier(result),
+                    "provider_calls": _provider_calls(result, charges),
+                    "provider_response_id": result.usages[0].response_id,
                 },
             )
             session.add(script)
-            session.add(
-                UsageRecord(
-                    id=uuid.uuid4(),
-                    topic_id=topic.id,
-                    provider="openai",
-                    operation="research_and_script",
-                    quantity=Decimal(result.usage.total_tokens),
-                    unit="tokens",
-                    cost_brl=cost_brl,
-                    occurred_at=datetime.now(UTC),
-                    extra_data={
-                        "model": result.usage.model,
-                        "response_id": result.usage.response_id,
-                        "request_id": result.usage.request_id,
-                        "input_tokens": result.usage.input_tokens,
-                        "output_tokens": result.usage.output_tokens,
-                        "web_search_calls": result.usage.web_search_calls,
-                        "cost_usd": str(cost_usd),
-                    },
-                )
-            )
+            for charge in charges:
+                session.add(_usage_record(topic.id, charge))
             topic.status = TopicStatus.SCRIPTED
-            topic.accumulated_cost_brl += cost_brl
+            topic.accumulated_cost_brl += sum((charge.cost_brl for charge in charges), Decimal(0))
             topic.extra_data = {
                 key: value
                 for key, value in topic.extra_data.items()

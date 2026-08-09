@@ -61,6 +61,52 @@ def perceptual_distance(left: str, right: str) -> int:
     return (int(left, 16) ^ int(right, 16)).bit_count()
 
 
+def visual_originality_score(
+    fingerprints: tuple[str, ...],
+    recent_fingerprints: tuple[str, ...],
+    *,
+    full_originality_distance: int = 12,
+) -> float:
+    """Score both within-video diversity and distance from prior catalog assets."""
+
+    def valid(value: str) -> bool:
+        if len(value) != 16:
+            return False
+        try:
+            int(value, 16)
+        except ValueError:
+            return False
+        return True
+
+    current = tuple(value for value in fingerprints if valid(value))
+    recent = tuple(value for value in recent_fingerprints if valid(value))
+    if not current:
+        return 0.0
+
+    def normalized(distance: int) -> float:
+        return min(distance / max(full_originality_distance, 1), 1.0) * 100
+
+    external_scores = [
+        normalized(min(perceptual_distance(value, other) for other in recent)) if recent else 100.0
+        for value in current
+    ]
+    internal_scores = [
+        normalized(
+            min(
+                perceptual_distance(value, other)
+                for other_index, other in enumerate(current)
+                if other_index != index
+            )
+        )
+        if len(current) > 1
+        else 100.0
+        for index, value in enumerate(current)
+    ]
+    external = sum(external_scores) / len(external_scores)
+    internal = sum(internal_scores) / len(internal_scores)
+    return round(external * 0.55 + internal * 0.45, 2)
+
+
 def exact_checksum(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import uuid
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,9 +19,18 @@ from packages.contracts.messages import (
 )
 from packages.database.models import OutboxMessage, ProcessedMessage
 from packages.domain.enums import MediaType
-from packages.media.catalog import inspect_image, render_fallback_visual
+from packages.media.catalog import (
+    inspect_image,
+    render_fallback_visual,
+    visual_originality_score,
+)
 from packages.media.provider import OpenAIMediaProvider
-from packages.media.renderer import RenderProbe
+from packages.media.renderer import (
+    AudioNormalizationReport,
+    RenderProbe,
+    RenderQualityAnalysis,
+    parse_render_quality_logs,
+)
 from packages.media.repository import MediaBudgetExceeded
 from packages.media.schemas import (
     GeneratedSceneVisual,
@@ -41,9 +51,16 @@ from packages.media.subtitles import (
     build_aligned_srt,
     build_srt,
     caption_chunks,
+    controlled_highlight_terms,
     reconcile_script_words,
+    validate_caption_layout,
 )
 from packages.media.visual_identity import plan_scenes
+from packages.media.voice import (
+    built_in_voice_evidence,
+    segment_voiceover,
+    voice_instructions_with_lexicon,
+)
 from packages.runtime.pipeline_coordinator import PipelineCoordinator
 
 
@@ -169,6 +186,63 @@ def test_transcription_timestamps_are_projected_onto_exact_script_text() -> None
         previous_end = end
 
 
+def test_technical_lexicon_highlights_one_term_and_preserves_approved_text() -> None:
+    script = "A OpenAI usa PostgreSQL no Brasil."
+    observed = (
+        TimedWord("A", 0.0, 0.2),
+        TimedWord("OpenAI", 0.2, 0.6),
+        TimedWord("usa", 0.6, 0.9),
+        TimedWord("Postgres", 0.9, 1.4),
+        TimedWord("no", 1.4, 1.6),
+        TimedWord("Brasil", 1.6, 2.0),
+    )
+
+    reconciled = reconcile_script_words(script, observed)
+    terms = controlled_highlight_terms(script)
+    srt = build_aligned_srt(reconciled, highlight_terms=terms)
+    report = validate_caption_layout(srt, expected_script=script)
+
+    assert [word.text for word in reconciled] == script.split()
+    assert '<font color="#FF5A36"><b>PostgreSQL</b></font>' in srt
+    assert report.valid is True
+    assert report.text_matches_script is True
+    assert report.highlighted_terms == 1
+
+
+def test_caption_layout_rejects_platform_unsafe_margin() -> None:
+    words = tuple(
+        TimedWord(word, index * 0.3, index * 0.3 + 0.25)
+        for index, word in enumerate(["Legenda", "curta", "e", "segura", "para", "celular."])
+    )
+    srt = build_aligned_srt(words)
+
+    report = validate_caption_layout(
+        srt,
+        expected_script="Legenda curta e segura para celular.",
+        margin_v_ass=10,
+    )
+
+    assert report.valid is False
+    assert any("bottom platform safe zone" in reason for reason in report.reasons)
+
+
+def test_voice_lexicon_segments_timeline_without_mutating_script() -> None:
+    script = "A OpenAI conecta uma API ao PostgreSQL. Depois publica no YouTube."
+    instructions = voice_instructions_with_lexicon("Fale em português brasileiro.", script)
+    words = tuple(
+        TimedWord(word, index * 0.55, index * 0.55 + 0.45)
+        for index, word in enumerate(script.split())
+    )
+    segments = segment_voiceover(words, maximum_words=8)
+
+    assert "OpenAI: pronuncie em pt-BR" in instructions
+    assert "não altere nenhuma palavra" in instructions
+    assert " ".join(segment.text for segment in segments) == script
+    assert segments[0].start_seconds == 0
+    assert segments[-1].end_seconds == words[-1].end_seconds
+    assert all(segment.metadata()["first_word_index"] >= 0 for segment in segments)
+
+
 def test_scene_durations_follow_aligned_narration_boundaries() -> None:
     plans = plan_scenes(media_context())
     tokens = [word for plan in plans for word in plan.narration.split()]
@@ -227,6 +301,23 @@ def test_fallback_visual_is_valid_and_templates_are_visually_distinct() -> None:
     assert (first.width, first.height) == (1024, 1536)
     assert first.caption_zone_clear is True
     assert first_content != second_content
+
+
+def test_local_quality_parsing_and_originality_are_measured() -> None:
+    analysis = parse_render_quality_logs(
+        "black_duration:1.2\nfreeze_duration:2.4\n"
+        "[Parsed_showinfo_3] n: 0 pts: 10\n[Parsed_showinfo_3] n: 1 pts: 20\n",
+        "silence_duration:3.0\nSummary:\n  I: -16.1 LUFS\n  Peak: -1.4 dBFS\n",
+        duration_seconds=60,
+    )
+
+    assert analysis.black_frame_ratio == pytest.approx(0.02)
+    assert analysis.silent_ratio == pytest.approx(0.05)
+    assert analysis.freeze_ratio == pytest.approx(0.04)
+    assert analysis.detected_scene_changes == 2
+    assert analysis.integrated_loudness_lufs == pytest.approx(-16.1)
+    assert visual_originality_score(("0" * 16, "0" * 16), ()) < 70
+    assert visual_originality_score(("0" * 16, "f" * 16), ("a" * 16,)) >= 90
 
 
 class FakeSpeech:
@@ -408,6 +499,33 @@ async def test_openai_speech_endpoint_uses_pinned_tts_model_and_cedar() -> None:
     assert speech.kwargs["input"] == context.script
     assert speech.kwargs["instructions"] == "Fale naturalmente em português brasileiro."
     assert "speed" not in speech.kwargs
+    assert result.license_data == built_in_voice_evidence(
+        model="gpt-4o-mini-tts-2025-12-15",
+        voice="cedar",
+    )
+
+
+@pytest.mark.asyncio
+async def test_openai_speech_uses_pronunciation_hints_without_changing_input() -> None:
+    context = replace(media_context(), script="A OpenAI usa PostgreSQL e uma API.")
+    speech = FakeSpeech()
+    client = SimpleNamespace(audio=SimpleNamespace(speech=speech))
+    speech_provider = OpenAIMediaProvider(
+        client,  # type: ignore[arg-type]
+        tts_model="gpt-4o-mini-tts-2025-12-15",
+        tts_voice="cedar",
+        tts_speed=1.0,
+        tts_instructions="Fale naturalmente em português brasileiro.",
+        image_model="gpt-image-2",
+        image_quality="low",
+        vision_model="gpt-5.6-luna",
+    )
+
+    await speech_provider.generate_voiceover(context, idempotency_key="media:lexicon")
+
+    assert speech.kwargs["input"] == context.script
+    assert "OpenAI: pronuncie em pt-BR" in str(speech.kwargs["instructions"])
+    assert "PostgreSQL: pronuncie em pt-BR" in str(speech.kwargs["instructions"])
 
 
 class FakeRepository:
@@ -416,13 +534,23 @@ class FakeRepository:
         self.persisted_assets = ()
         self.costs = None
         self.released = False
+        self.rejected_quality_report: dict[str, object] | None = None
+        self.failure_reason: str | None = None
         self.reservations: list[Decimal] = []
 
     async def acquire(self, command: object) -> MediaContext:
         return self.context
 
-    async def release(self, command: object) -> None:
+    async def release(
+        self,
+        command: object,
+        *,
+        quality_report: dict[str, object] | None = None,
+        failure_reason: str | None = None,
+    ) -> None:
         self.released = True
+        self.rejected_quality_report = quality_report
+        self.failure_reason = failure_reason
 
     async def find_cached_visuals(self, prompt_hashes: tuple[str, ...]):
         return {}
@@ -460,6 +588,7 @@ class FakeProvider:
             model="gpt-audio-1.5",
             voice="cedar",
             usage=SpeechUsage(text_input_tokens=100, audio_output_tokens=1_000),
+            license_data=built_in_voice_evidence(model="gpt-audio-1.5", voice="cedar"),
         )
 
     async def generate_visual(
@@ -538,6 +667,7 @@ class FakeRenderer:
         self.scene_count = 0
         self.source_duration = source_duration
         self.scene_durations: tuple[float, ...] = ()
+        self.normalized = False
 
     async def adjust_audio_tempo(self, **kwargs: object) -> None:
         self.adjusted_tempo = float(kwargs["tempo"])
@@ -547,6 +677,20 @@ class FakeRenderer:
 
     async def probe_duration(self, audio_path: Path) -> float:
         return self.source_duration
+
+    async def normalize_voiceover(self, **kwargs: object) -> AudioNormalizationReport:
+        self.normalized = True
+        output_path = kwargs["output_path"]
+        assert isinstance(output_path, Path)
+        output_path.write_bytes(b"normalized-mp3")
+        return AudioNormalizationReport(
+            input_duration_seconds=self.source_duration,
+            output_duration_seconds=self.source_duration,
+            trimmed_seconds=0,
+            integrated_loudness_lufs=-16,
+            true_peak_dbfs=-1.5,
+            silent_ratio=0,
+        )
 
     async def render_scenes(self, **kwargs: object) -> None:
         scene_paths = kwargs["scene_paths"]
@@ -571,6 +715,16 @@ class FakeRenderer:
             audio_codec="aac",
         )
 
+    async def analyze_render(self, video_path: Path) -> RenderQualityAnalysis:
+        return RenderQualityAnalysis(
+            black_frame_ratio=0,
+            silent_ratio=0,
+            freeze_ratio=0,
+            detected_scene_changes=max(self.scene_count - 1, 0),
+            integrated_loudness_lufs=-16,
+            true_peak_dbfs=-1.5,
+        )
+
 
 def build_service(
     context: MediaContext,
@@ -578,7 +732,7 @@ def build_service(
     provider_instance: FakeProvider | None = None,
     storage: FakeStorage | None = None,
     renderer: FakeRenderer | None = None,
-    per_video_budget_usd: Decimal = Decimal("0.50"),
+    per_video_budget_usd: Decimal = Decimal("3.50"),
 ):
     repository = FakeRepository(context)
     provider_instance = provider_instance or FakeProvider()
@@ -619,7 +773,8 @@ async def test_media_service_renders_multiscene_package_with_thumbnail() -> None
     assert result.video_asset_id == context.video_asset_id
     assert renderer.scene_count == 12
     assert renderer.adjusted_tempo is None
-    assert repository.reservations == [Decimal("0.50")]
+    assert renderer.normalized is True
+    assert repository.reservations == [Decimal("3.25")]
     assert len(repository.persisted_assets) == 16
     assert len(storage.uploads) == 16
     assert {asset.media_type for asset in repository.persisted_assets} == set(MediaType)
@@ -631,17 +786,29 @@ async def test_media_service_renders_multiscene_package_with_thumbnail() -> None
     )
     assert video.duration_seconds == 58
     assert video.generation_data["soundtrack"] == "procedural-rhythmic-orbita-v3"
+    assert video.generation_data["soundtrack_ducking"] == "ffmpeg-sidechaincompress-v1"
+    assert video.generation_data["publication_quality_report"]["decision"] == "approve"
+    voiceover = next(
+        asset for asset in repository.persisted_assets if asset.media_type == MediaType.VOICEOVER
+    )
+    assert voiceover.license_data["voice"] == "cedar"
+    assert voiceover.license_data["non_imitative"] is True
+    assert voiceover.generation_data["segments"]
     assert repository.costs.total_brl > 0
 
 
 @pytest.mark.asyncio
-async def test_media_service_keeps_provider_failure_inside_single_image_budget() -> None:
+async def test_media_service_keeps_one_provider_failure_inside_twelve_image_budget() -> None:
     class FailingImageProvider(FakeProvider):
         async def generate_visual(self, context, plan, *, idempotency_key: str):
-            raise ConnectionError("image provider unavailable")
-
-        async def inspect_visuals(self, visuals, *, idempotency_key: str):
-            raise AssertionError("local fallback scenes must not require remote inspection")
+            if plan.position == 1:
+                self.visual_calls += 1
+                raise ConnectionError("image provider unavailable")
+            return await super().generate_visual(
+                context,
+                plan,
+                idempotency_key=idempotency_key,
+            )
 
     context = media_context()
     service, repository, _, _, renderer = build_service(
@@ -654,9 +821,7 @@ async def test_media_service_keeps_provider_failure_inside_single_image_budget()
     assert renderer.scene_count == 12
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
     assert sum(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images) == 1
-    assert (
-        sum(asset.generation_data["model"] == "orbita-editorial-card-v2" for asset in images) == 11
-    )
+    assert sum(asset.generation_data["model"] == "gpt-image-2" for asset in images) == 11
 
 
 @pytest.mark.asyncio
@@ -701,11 +866,40 @@ async def test_media_service_rejects_irrelevant_visual_without_paid_retry() -> N
 
     await service.render(media_command(context))
 
-    assert provider.visual_calls == 1
+    assert provider.visual_calls == 12
     assert provider.inspection_calls == 1
     assert renderer.scene_count == 12
     images = [asset for asset in repository.persisted_assets if asset.media_type == MediaType.IMAGE]
     assert sum(asset.generation_data["model"] == "orbita-fallback-v1" for asset in images) == 1
+
+
+@pytest.mark.asyncio
+async def test_media_service_persists_explainable_report_when_final_gate_rejects() -> None:
+    class BlackFrameRenderer(FakeRenderer):
+        async def analyze_render(self, video_path: Path) -> RenderQualityAnalysis:
+            return RenderQualityAnalysis(
+                black_frame_ratio=0.2,
+                silent_ratio=0,
+                freeze_ratio=0,
+                detected_scene_changes=11,
+                integrated_loudness_lufs=-16,
+                true_peak_dbfs=-1.5,
+            )
+
+    context = media_context()
+    service, repository, _, storage, _ = build_service(
+        context,
+        renderer=BlackFrameRenderer(),
+    )
+
+    with pytest.raises(MediaQualityError, match="decided reject"):
+        await service.render(media_command(context))
+
+    assert repository.released is True
+    assert repository.rejected_quality_report is not None
+    assert repository.rejected_quality_report["decision"] == "reject"
+    assert repository.rejected_quality_report["signal_evidence"]["black_frame_ratio"] == 0.2
+    assert storage.uploads == []
 
 
 @pytest.mark.asyncio
@@ -754,7 +948,7 @@ async def test_media_service_blocks_estimate_above_runtime_budget() -> None:
     context = media_context()
     service, repository, provider, _, _ = build_service(
         context,
-        per_video_budget_usd=Decimal("0.49"),
+        per_video_budget_usd=Decimal("3.24"),
     )
 
     with pytest.raises(MediaBudgetExceeded):
